@@ -55,7 +55,7 @@ Every allocator satisfies all of these; a candidate never trades one for speed.
 | `src/KimiAlloc/Native/Windows.ll`, `Api.ll`, `KimiAlloc.h` | The platform functions (pages and thread identity) and the public native interface, shared by every allocator. |
 | `src/KimiAlloc/Native/Build.ps1` | Binds the template's markers and builds the DLL. |
 | `src/KimiAlloc/Heap.cs` | The .NET interface to the DLL. |
-| `src/Prototypes/` | The C prototype of each design, to be read: `<Name>.c`, with what they share in `Common.h` and `Medium.h`. Not part of any build. |
+| `src/Prototypes/` | The C prototype of each design, to be read: `<Name>.c`, with what they share in the headers beside them. Not part of any build. |
 | `src/Benchmark/` | `Worker.c` holds the native workloads; `Program.cs` runs each in a new process and records the results. |
 | `tests/KimiAlloc.Tests/` | `HeapTests` checks the contract for every allocator; `BaselineTests` pins the baseline's own policy; `CandidateTests` runs the native checks of `Checks.c` on a multithreaded candidate. |
 | `docs/` | One design document per candidate, with its measured results and verdict. `MT_COMMON.md` holds what the multithreaded candidates share. |

@@ -3,23 +3,7 @@
 // A thread allocates from and releases to lists of its own, without atomic operations. Only when a list is empty or full does it
 // exchange a batch of up to 32 blocks with the central Slabs, which are split into 16 shards. A block always returns to the shard
 // of its Slab, whichever thread releases it. Lock order: central, then page group; carve_lock, then a medium list.
-#include "Common.h"
-
-enum { Shards = 16, SpareRegions = 4, RegionPages = 255, MediumClasses = 8 };
-
-// How a shard is asked for blocks.
-typedef enum {
-    Own,  // the caller's shard: wait for locks; ask the OS only for the shard's first Region
-    Try,  // another shard: do not wait, do not ask the OS
-    Grow, // the caller's shard: wait, and ask the OS
-    Wait  // another shard after the OS failed: wait, do not ask the OS
-} How;
-
-static int enter(Lock *l, How how) {
-    if (how == Try) return try_lock(l);
-    lock(l);
-    return 1;
-}
+#include "Sharded.h"
 
 // ---- Data
 
@@ -82,9 +66,6 @@ static Record *volatile buckets[256];
 #define REMOVE(head, x)                                                                                                            \
     ((x)->prev ? ((x)->prev->next = (x)->next) : ((head) = (x)->next), (x)->next ? (x)->next->prev = (x)->prev : NULL)
 
-// Blocks in a batch: at most 4 KiB and at most 32.
-static inline u32 batch(int c) { return PageSize / width[c] < 32 ? PageSize / width[c] : 32; }
-
 // ---- Pages of a shard
 
 static u8 *take_page(u32 q, u8 *number, How how) {
@@ -142,7 +123,7 @@ static int64_t give_page(Slab *s) {
 
 // ---- Central Slabs
 
-// A list of 1 to batch(c) blocks from one Slab of shard q, or null.
+// A list of 1 to batch_size[c] blocks from one Slab of shard q, or null.
 static void *fetch_from(u32 q, int c, How how, u64 *count) {
     if (!enter(&central[q][c].lock, how)) return NULL;
     Slab *s = central[q][c].ready;
@@ -162,7 +143,7 @@ static void *fetch_from(u32 q, int c, How how, u64 *count) {
     }
     void *list = NULL;
     u32 taken = 0;
-    while (taken < batch(c)) {
+    while (taken < batch_size[c]) {
         void *p = s->free;
         if (p) {
             s->free = LINK(p);
@@ -177,7 +158,7 @@ static void *fetch_from(u32 q, int c, How how, u64 *count) {
         taken++;
     }
     s->used += (u16)taken;
-    if (s->used == CAPACITY(c)) REMOVE(central[q][c].ready, s);
+    if (s->used == slots[c]) REMOVE(central[q][c].ready, s);
     unlock(&central[q][c].lock);
     *count = taken;
     return list;
@@ -204,7 +185,7 @@ static void *fetch(int c, u64 *count) {
     return borrow(q, c, Wait, count);
 }
 
-// Returns a list of at most batch(c) blocks. It is first cut, without a lock, into runs of blocks of one page, so that many
+// Returns a list of at most batch_size[c] blocks. It is first cut, without a lock, into runs of blocks of one page, so that many
 // threads returning blocks of one shard hold its lock only briefly.
 static int64_t give_back(int c, void *list) {
     struct {
@@ -222,7 +203,7 @@ static int64_t give_back(int c, void *list) {
             tail = list;
             count++;
         }
-        if (count == CAPACITY(c)) {
+        if (count == slots[c]) {
             // Every slot is here, so the Slab is in no list and no other thread can reach it.
             int64_t e = give_page((Slab *)page);
             if (error == -1) error = e;
@@ -241,7 +222,7 @@ static int64_t give_back(int c, void *list) {
             Slab *s = (Slab *)PAGE_OF(run[i].head);
             LINK(run[i].tail) = s->free;
             s->free = run[i].head;
-            if (s->used == CAPACITY(c)) PUSH(central[q][c].ready, s);
+            if (s->used == slots[c]) PUSH(central[q][c].ready, s);
             s->used -= (u16)run[i].count;
             if (s->used == 0) {
                 REMOVE(central[q][c].ready, s);
@@ -301,7 +282,7 @@ static NOINLINE void *refill(Record *r, int c) {
     void *list = m->spare;
     if (list) {
         m->spare = NULL;
-        m->count = batch(c);
+        m->count = batch_size[c];
     } else if (!(list = fetch(c, &m->count))) {
         return NULL;
     }
@@ -319,72 +300,6 @@ static NOINLINE int64_t spill(Record *r, int c, void *p) {
     m->active = p;
     m->count = 1;
     return old ? give_back(c, old) : -1;
-}
-
-// ---- Medium blocks: a locked list per shard and class. A block returns to the shard that carved it, byte 1 of its page.
-
-static CACHE_LINE struct {
-    Lock lock;
-    void *head;
-    u8 padding[48];
-} medium[Shards][MediumClasses];
-
-static Lock carve_lock;
-static u8 *carve_next, *carve_end;
-
-static void *medium_pop(u32 q, int k) { // holds the list's lock, and releases it
-    void *p = medium[q][k].head;
-    if (p) medium[q][k].head = LINK(p);
-    unlock(&medium[q][k].lock);
-    return p;
-}
-
-static void medium_push(u32 q, int k, void *p) {
-    lock(&medium[q][k].lock);
-    LINK(p) = medium[q][k].head;
-    medium[q][k].head = p;
-    unlock(&medium[q][k].lock);
-}
-
-static void *medium_borrow(u32 q, int k, How how) {
-    for (u32 i = 1; i <= Shards; i++) {
-        u32 t = (q + i) % Shards;
-        if (how == Try && !LOAD_HINT(&medium[t][k].head)) continue;
-        if (!enter(&medium[t][k].lock, how)) continue;
-        void *p = medium_pop(t, k);
-        if (p) return p;
-    }
-    return NULL;
-}
-
-static NOINLINE void *medium_alloc(int k) {
-    u32 q = hash_id(thread_id(), 4);
-    lock(&medium[q][k].lock);
-    void *p = medium_pop(q, k);
-    if (p) return p;
-
-    u64 size = 2048ull << k, carved = size < PageSize ? PageSize : size;
-    lock(&carve_lock);
-    if ((u64)(carve_end - carve_next) < carved) {
-        u8 *region = NULL;
-        if ((p = medium_borrow(q, k, Try)) || !(region = pages(RegionSize))) {
-            unlock(&carve_lock);
-            return p ? p : medium_borrow(q, k, Wait);
-        }
-        carve_next = region;
-        carve_end = region + RegionSize;
-    }
-    u8 *start = carve_next;
-    carve_next += carved;
-    unlock(&carve_lock);
-    *(u64 *)start = (u64)(MediumTag + k) | (u64)q << 8;
-    if (size < PageSize) medium_push(q, k, start + size + 16); // the second half of the page
-    return start + 16;
-}
-
-static NOINLINE int64_t medium_free(void *p, int k) {
-    medium_push(PAGE_OF(p)[1], k, p);
-    return -1;
 }
 
 // ---- Interface
@@ -415,7 +330,7 @@ API int64_t kimi_free(void *p) {
     Record *r = record();
     if (LIKELY(r)) {
         Magazine *m = &r->magazine[c];
-        if (LIKELY(m->count < batch(c))) {
+        if (LIKELY(m->count < batch_size[c])) {
             LINK(p) = m->active;
             m->active = p;
             m->count++;

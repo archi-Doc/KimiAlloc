@@ -62,7 +62,7 @@ static const u16 width[Classes] = {16,  32,  48,  64,  80,  96,  112, 128, 144, 
 static const u8 class_of[64] = {0,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 14,
                                 15, 15, 15, 15, 16, 16, 16, 17, 17, 17, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 20,
                                 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21};
-static inline int medium_class(u64 bytes) { return 64 - (int)__lzcnt64(bytes + 15) - 11; }
+static inline int medium_class(u64 bytes) { return 64 - __builtin_clzll(bytes + 15) - 11; }
 
 // The first byte of a block's page tells its kind: 0 large run, 1 to 22 small class + 1, 32 to 39 medium class + 32.
 enum { MediumTag = 32 };
