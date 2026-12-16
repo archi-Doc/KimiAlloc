@@ -49,7 +49,7 @@ static CACHE_LINE struct {
     u32 batches;                // how many of list are in use
     Slab *ready;                // Slabs with a free slot
     void *list[CentralBatches]; // full batches, each given up where its first block belongs
-    u8 padding[16];
+    u8 padding[48 - 8 * CentralBatches];
 } central[Shards][Classes];
 
 _Static_assert(sizeof(central[0][0]) == 64, "");

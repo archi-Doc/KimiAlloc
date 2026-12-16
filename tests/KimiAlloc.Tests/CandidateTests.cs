@@ -15,6 +15,11 @@ public class CandidateTests
     [InlineData("borrow_all")]
     [InlineData("shards")]
     [InlineData("whole_pages")]
+    [InlineData("kept", "1")]
+    [InlineData("kept", "4")]
+    [InlineData("kept", "5")]
+    [InlineData("kept", "7")]
+    [InlineData("kept_pages")]
     [InlineData("handover")]
     [InlineData("inherited")]
     [InlineData("other_shards")]
@@ -35,6 +40,7 @@ public class CandidateTests
     // The order of a few instructions decides each run, so only many runs can show a mistake.
     [Theory]
     [InlineData("wait_for_pages")]
+    [InlineData("wait_for_batch")]
     [InlineData("simultaneous_start")]
     public void CheckManyTimes(string name)
     {

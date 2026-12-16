@@ -188,13 +188,13 @@ static void sizes(void) {
 }
 
 // Every count around a batch, enough times that losing one block in a round adds two Regions. Nothing else runs in the process, so the
-// pages held stay exactly the same.
+// pages held stay exactly the same. A thread keeps two batches and a shard may keep four, so the last two counts reach the Slabs.
 static void batches(void) {
-    void *blocks[3 * 32 + 1];
+    void *blocks[7 * 32 + 1];
     for (int c = 0; c < 22; ++c) {
         uint32_t width = widths[c];
-        int n = batch_of((int)width), counts[] = {1, n, n + 1, 2 * n, 2 * n + 1, 3 * n + 1};
-        for (int k = 0; k < 6; ++k) {
+        int n = batch_of((int)width), counts[] = {1, n, n + 1, 2 * n, 2 * n + 1, 3 * n + 1, 6 * n + 1, 7 * n + 1};
+        for (int k = 0; k < 8; ++k) {
             int count = counts[k];
             for (int i = 0; i < count; ++i) blocks[i] = take_marked(width, (uint32_t)(i + k));
             for (int i = 0; i < count; ++i) drop_marked(blocks[i]);
@@ -226,13 +226,16 @@ static void slab_limits(void) {
 
 // The first refill issues slots 31 down to 0. Return only slots 4 down to 0 to the central list, using another shard's blocks
 // to push them out of the releasing thread's cache. Starting new slots at 27 instead of 32 would overwrite live blocks.
+// The batch with the five blocks begins with a block of b's shard. Six batches released before it fill the releasing thread's cache
+// and what b's shard may keep, so that this batch is taken apart.
 static void mixed_refill(void) {
     int a, b;
     different_shards(&a, &b);
-    void *blocks[63], *other[60];
-    share first = {blocks, 32, 64}, filler = {other, 60, 64};
+    void *blocks[63], *other[6 * 32 + 60];
+    share first = {blocks, 32, 64}, both = {other, 6 * 32 + 60, 64}, ahead = {other, 6 * 32, 64}, filler = {other + 6 * 32, 60, 64};
     on(a, take_share, &first);
-    on(b, take_share, &filler);
+    on(b, take_share, &both);
+    drop_share(&ahead);
     for (int i = 0; i < 27; ++i) memset(blocks[i], i + 1, 64);
     for (int i = 27; i < 32; ++i) drop_marked(blocks[i]);
     drop_share(&filler);
@@ -251,13 +254,15 @@ static void mixed_refill(void) {
 
 // Fill two Regions. Flush the first to the spare list, then fill it with another class while the page layer refuses growth.
 // Its recycled pages are taken in reverse order, so their original page numbers differ from the number now in use.
+// The shard may keep four batches: the first 24 blocks released are single ones of pages in the second Region that stay in use.
 static void recycled_pages(void) {
-    enum { Pages = 255, PerRegion = Pages * 4 };
+    enum { Pages = 255, PerRegion = Pages * 4, Singles = PerRegion + 8, Kept = 24 };
     void *blocks[2 * PerRegion], *reused[Pages * 5];
     for (int i = 0; i < 2 * PerRegion; ++i) blocks[i] = take_marked(1000, (uint32_t)i);
     char *first = run_of(blocks[0]);
     REQUIRE(run_of(blocks[PerRegion]) != first);
-    for (int i = 0; i < PerRegion + 8; ++i) drop_marked(blocks[i]);
+    for (int i = 0; i < Kept; ++i) drop_marked(blocks[Singles + 4 * i]);
+    for (int i = 0; i < Singles; ++i) drop_marked(blocks[i]);
     refuse_pages = 1;
     for (int i = 0; i < Pages * 5; ++i) {
         reused[i] = take_marked(800, (uint32_t)i);
@@ -265,7 +270,8 @@ static void recycled_pages(void) {
     }
     REQUIRE(kimi_alloc(800) == NULL);
     for (int i = 0; i < Pages * 5; ++i) drop_marked(reused[i]);
-    for (int i = PerRegion + 8; i < 2 * PerRegion; ++i) drop_marked(blocks[i]);
+    for (int i = Singles; i < 2 * PerRegion; ++i)
+        if (i % 4 || i >= Singles + 4 * Kept) drop_marked(blocks[i]);
     refuse_pages = 0;
 }
 
@@ -293,6 +299,7 @@ static void shards(void) {
     int a, b;
     different_shards(&a, &b);
     uint64_t settled = 0;
+    int apart = 0;
     for (int round = 0; round < 60; ++round) {
         uint32_t size = sizes_used[round % 6];
         share from_a = {blocks, Each, size}, from_b = {blocks + Each, Each, size};
@@ -300,7 +307,7 @@ static void shards(void) {
         begin(b, take_share, &from_b);
         finish(a);
         finish(b);
-        REQUIRE(run_of(blocks[Each / 2]) != run_of(blocks[Each + Each / 2]));
+        apart += run_of(blocks[Each / 2]) != run_of(blocks[Each + Each / 2]);
         shuffle(blocks, 2 * Each, (uint32_t)round + 1);
         share part[Workers];
         for (int w = 0; w < Workers; ++w) part[w] = (share){blocks + w * (2 * Each / Workers), 2 * Each / Workers, size};
@@ -308,16 +315,24 @@ static void shards(void) {
         for (int w = 0; w < Workers; ++w) finish(w + 4);
         if (round == 29) settled = held_peak;
     }
+    REQUIRE(apart >= 30);                                    // a thread may also borrow, or get a batch of mixed blocks
     REQUIRE(held_peak <= settled + 2 * MiB);
 }
 
 // All blocks of each page return together, in three orders, where a page holds no more than a batch; the pages then serve another class.
+// The four batches that a shard may keep come first, from consecutive pages: the blocks taken after the two batches in the cache.
 static void whole_pages(void) {
     static void *blocks[255 * 31];
     for (int c = 7; c < 22; ++c) {
         int width = widths[c], capacity = capacity_of(width), count = 200 * capacity;
         for (int order = 0; order < 3; ++order) {
+            void *cached[2 * 32], *kept[4 * 32];
+            int n = batch_of(width);
+            for (int i = 0; i < 2 * n; ++i) cached[i] = take_marked((uint32_t)width, (uint32_t)i);
+            for (int i = 0; i < 4 * n; ++i) kept[i] = take_marked((uint32_t)width, (uint32_t)i);
             for (int i = 0; i < count; ++i) blocks[i] = take_marked((uint32_t)width, (uint32_t)i);
+            for (int i = 0; i < 4 * n; ++i) drop_marked(kept[i]);
+            for (int i = 0; i < 2 * n; ++i) drop_marked(cached[i]);
             if (order == 1) for (int i = 0; i < count / 2; ++i) {
                 void *other = blocks[i];
                 blocks[i] = blocks[count - 1 - i];
@@ -327,8 +342,9 @@ static void whole_pages(void) {
             for (int i = 0; i < count; ++i) drop_marked(blocks[i]);
         }
     }
-    // One class at a time used 200 pages. Besides them at most two batches of each class, 430 blocks, can hold a page: 3 Regions and a
-    // page run of records. Had the pages not become free for other classes, 15 classes would hold 12 Regions.
+    // One class at a time used 200 pages and those of six batches. Besides them the two batches of each class in the cache, 430 blocks,
+    // can hold a page each, and the four that the shard keeps at most five pages a class: 3 Regions and a page run of records. Had the
+    // pages not become free for other classes, 15 classes would hold 12 Regions.
     REQUIRE(held < 4 * MiB);
 }
 
@@ -471,7 +487,15 @@ static void take_until_null(void *unused) {
 
 static void drop_without_record(void *argument) {
     void **blocks = argument;
+    REQUIRE(!kimi_alloc(24));
     for (int i = 0; i < 100; ++i) drop(blocks[i]);
+}
+
+// Each thread stays alive, so that it keeps its identity and its record.
+static DWORD WINAPI use_record(void *result) {
+    *(void *volatile *)result = kimi_alloc(24);
+    Sleep(INFINITE);
+    return 0;
 }
 
 // The layer has no pages: null, releases still work, and the allocator recovers.
@@ -488,6 +512,15 @@ static void no_pages(void) {
     void *loose[100];
     for (int i = 0; i < 100; ++i) loose[i] = take(i % 2 ? 24 : 5000);
     refuse_pages = 1;
+    void *volatile got = NULL;
+    for (int threads = 0;; ++threads) {                      // until a thread gets no record, while a's shard has free pages
+        REQUIRE(threads < 200);
+        got = (void *)&got;
+        HANDLE user = CreateThread(NULL, 0, use_record, (void *)&got, 0, NULL);
+        REQUIRE(user);
+        while (got == (void *)&got) Sleep(0);
+        if (!got) break;
+    }
     HANDLE thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)drop_without_record, loose, 0, NULL);
     REQUIRE(thread);
     WaitForSingleObject(thread, INFINITE);
@@ -518,52 +551,184 @@ static void no_release(void) {
     drop_share(&all);
 }
 
-// The layer has no pages while a's shard always has free ones, in a Region that goes between empty and used. b must find them.
+// The layer has no pages while the mover's shard always has free ones, in a Region that goes between empty and used. Another thread must
+// find them. It misses them only if each of its two looks meets a move, so the time between the two moves of a turn varies, and every
+// other class tries once. A try that succeeds keeps a page, so the next one needs a new Region.
+// All earlier Regions are full of pages in use. The mover's cache holds two whole pages of them, and 16 single blocks of others go
+// first, so that a shard that keeps four batches has them. The page that the mover takes besides returns to the new Region.
 static volatile LONG turns, stop;
 static void *volatile gift;
 static void keep_region_moving(void *unused) {
     (void)unused;
-    static void *mine[255 * 4 + 40];
-    void *p[24];
-    int n = 0;
-    for (int i = 0; i < 255 * 4 + 40; ++i) mine[n++] = take(1000);
-    for (int i = 0; i < 48; ++i) drop(mine[--n]);
-    gift = mine[--n];
-    while (!stop) {
-        for (int i = 0; i < 24; ++i) p[i] = take(1000);
-        for (int i = 24; i-- > 8;) drop(p[i]);
-        for (int i = 0; i < 8; ++i) drop(p[i]);
+    enum { Cached = 8, Singles = 16, Page = 4, All = Cached + Singles + Page };
+    static void *p[All];
+    for (int i = 0; i < Cached + Singles; ++i) {
+        p[i] = take(1000);                                   // later calls get the same blocks, free since the last turn
+        if (!gift && i >= Cached) for (int j = 0; j < 3; ++j) take(1000);
+    }
+    int regions = run_count;
+    do {
+        if (!gift) gift = take(1000);
+        p[All - Page] = take(1000);
+    } while (run_count == regions);
+    for (int i = 1; i < Page; ++i) p[All - Page + i] = take(1000);
+    for (;;) {
+        for (int i = Cached; i < All; ++i) drop(p[i]);
+        for (int i = 0; i < Cached; ++i) drop(p[i]);
         InterlockedIncrement(&turns);
+        if (stop) break;
+        for (int i = 0; i < All; ++i) p[i] = take(1000);
+        for (volatile LONG wait = turns % 256; wait > 0; --wait) {}
     }
 }
 
-static void take_small(void *argument) { *(void **)argument = kimi_alloc(64); }
+static uint32_t wanted;
+static void take_wanted(void *result) { *(void **)result = kimi_alloc(wanted); }
 static void release_gift(void *unused) {
     (void)unused;
     drop(gift);                                              // makes a record
 }
 
-static DWORD WINAPI start_mover(void *unused) {
-    keep_region_moving(unused);
-    return 0;
+static void wait_for_pages(void) {
+    start_actors(2);
+    for (int c = 0; c < 21; ++c) {                           // the last class is the mover's
+        turns = stop = refuse_pages = 0;
+        begin(0, keep_region_moving, NULL);
+        while (turns < 50) YieldProcessor();
+        refuse_pages = 1;
+        if (c == 0) on(1, release_gift, NULL);
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        for (LONGLONG i = now.QuadPart % 400; i > 0; --i) YieldProcessor();
+        void *p = NULL;
+        wanted = widths[c];
+        on(1, take_wanted, &p);
+        stop = 1;
+        finish(0);
+        REQUIRE(p);
+    }
 }
 
-static void wait_for_pages(void) {
-    HANDLE mover = CreateThread(NULL, 0, start_mover, NULL, 0, NULL);
-    REQUIRE(mover);
-    while (turns < 100) YieldProcessor();
+// ---- What a shard keeps of the batches given up
+
+static struct { void *blocks[600000]; int count; } pile[2];  // blocks taken until the layer had no pages
+static uint32_t pile_size;
+static void take_all(void *argument) {
+    int which = (int)(intptr_t)argument;
+    int n = 0;
+    for (uint32_t *p; (p = kimi_alloc(pile_size)); pile[which].blocks[n++] = p) {
+        REQUIRE(n < 600000);
+        memset(p, which + 1, pile_size);
+        p[0] = pile_size;
+        p[1] = (uint32_t)n;
+    }
+    pile[which].count = n;
+}
+
+static void drop_pile(void *argument) {                      // skips the blocks that another thread released
+    int which = (int)(intptr_t)argument;
+    for (int i = 0; i < pile[which].count; ++i) {
+        uint32_t *p = pile[which].blocks[i];
+        if (!p) continue;
+        REQUIRE(p[0] == pile_size && p[1] == (uint32_t)i);   // a block given twice would have the later number
+        for (uint32_t j = 8; j < pile_size; ++j) REQUIRE(((uint8_t *)p)[j] == which + 1);
+        drop(p);
+    }
+}
+
+typedef struct { int count, step; } part;
+static void drop_part(void *argument) {
+    part *t = argument;
+    for (int i = 0; i < t->count; ++i) {
+        REQUIRE(i * t->step < pile[0].count);
+        drop(pile[0].blocks[i * t->step]);
+        pile[0].blocks[i * t->step] = NULL;
+    }
+}
+
+static void free_regions(void) {                             // three empty Regions and no more pages
+    static void *blocks[3 * 255 * 4];
+    share all = {blocks, 3 * 255 * 4, 1000};
+    start_actors(4);
+    on(3, take_share, &all);
+    on(3, drop_share, &all);
+    for (int i = 0; i < 3; ++i) {                            // records. Four blocks are a batch, so the caches stay empty
+        share batch = {blocks, 4, 1000};
+        on(i, take_share, &batch);
+        drop_share(&batch);
+    }
     refuse_pages = 1;
-    start_actors(1);
-    on(0, release_gift, NULL);
+}
+
+// One thread takes every free block of a class. Another releases its own two batches and k more, and a third gets exactly the k back.
+static void kept(int k) {
+    free_regions();
+    for (int c = 0; c < 22; ++c) {
+        int n = batch_of(widths[c]);
+        pile_size = widths[c];
+        on(0, take_all, (void *)0);
+        on(1, drop_part, &(part){(2 + k) * n, 1});
+        on(2, take_all, (void *)1);
+        REQUIRE(pile[1].count == k * n);
+        on(2, drop_pile, (void *)1);
+        on(0, drop_pile, (void *)0);
+    }
+}
+
+// Batches hold single blocks of pages whose other blocks are released. Another class may use every free page, but none of these.
+static void kept_pages(void) {
+    free_regions();
+    static const uint32_t some[] = {16, 64, 144, 448};
+    for (int i = 0; i < 4; ++i) {
+        pile_size = some[i];
+        int n = batch_of((int)pile_size);
+        on(0, take_all, (void *)0);
+        on(1, drop_part, &(part){6 * n, capacity_of((int)pile_size) + 1});
+        on(0, drop_pile, (void *)0);
+        pile_size = 800;
+        on(2, take_all, (void *)1);
+        REQUIRE(pile[1].count > 0);
+        pile_size = some[i];
+        on(1, take_all, (void *)0);
+        REQUIRE(pile[0].count >= 6 * n);                     // its own two batches and the shards' four
+        pile_size = 800;
+        on(2, drop_pile, (void *)1);
+        pile_size = some[i];
+        on(1, drop_pile, (void *)0);
+    }
+}
+
+// The only free blocks are three batches, of which the mover always takes two and returns them. Another thread must get a block.
+static void move_batches(void *unused) {
+    (void)unused;
+    void *p[16];
+    for (int i = 0; i < 20; ++i) drop(pile[0].blocks[--pile[0].count]);
+    while (!stop) {
+        for (int i = 0; i < 16; ++i) p[i] = take(1008);
+        for (int i = 0; i < 16; ++i) drop(p[i]);
+        InterlockedIncrement(&turns);
+    }
+}
+
+static void wait_for_batch(void) {
+    start_actors(2);
+    void *first = take(1008), *p = NULL;
+    gift = first;
+    on(1, release_gift, NULL);
+    refuse_pages = 1;
+    wanted = 1008;
+    on(1, take_wanted, &p);
+    REQUIRE(p == first);                                     // the cache of actor 1 is empty again
+    pile_size = 1008;
+    on(0, take_all, (void *)0);
+    begin(0, move_batches, NULL);
+    while (turns < 50) YieldProcessor();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     for (LONGLONG i = now.QuadPart % 400; i > 0; --i) YieldProcessor();
-    void *p = NULL;
-    on(0, take_small, &p);
-    LONG seen = turns;
-    while (turns < seen + 50) YieldProcessor();
+    on(1, take_wanted, &p);
     stop = 1;
-    WaitForSingleObject(mover, INFINITE);
+    finish(0);
     REQUIRE(p);
 }
 
@@ -627,6 +792,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "no_pages")) no_pages();
     else if (!strcmp(name, "no_release")) no_release();
     else if (!strcmp(name, "wait_for_pages")) wait_for_pages();
+    else if (!strcmp(name, "kept")) kept(a);
+    else if (!strcmp(name, "kept_pages")) kept_pages();
+    else if (!strcmp(name, "wait_for_batch")) wait_for_batch();
     else if (!strcmp(name, "stress")) stress(a, b);
     else if (!strcmp(name, "repeat")) repeat(a, b, c, d);
     else return 2;
