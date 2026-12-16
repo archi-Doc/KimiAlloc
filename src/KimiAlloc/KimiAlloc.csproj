@@ -1,16 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <NativeDir>$(BaseIntermediateOutputPath)$(Configuration)/$(TargetFramework)/native</NativeDir>
+    <Template>Native/HeapRuntime.ll.in</Template>
+    <Template Condition="'$(Allocator)' != 'Baseline'">Native/Candidates/$(Allocator).ll.in</Template>
   </PropertyGroup>
   <ItemGroup>
     <None Include="$(NativeDir)/KimiAlloc.Native.dll" Link="KimiAlloc.Native.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(NativeDir)/KimiAlloc.Native.lib" Link="KimiAlloc.Native.lib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
   <Target Name="BuildAllocator" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'"
-          Inputs="Native/HeapRuntime.ll.in;Native/Windows.ll;Native/Api.ll;Native/Build.ps1;$(MSBuildProjectFullPath)"
+          Inputs="$(Template);Native/Windows.ll;Native/Api.ll;Native/Build.ps1;$(MSBuildProjectFullPath)"
           Outputs="$(NativeDir)/KimiAlloc.Native.dll;$(NativeDir)/KimiAlloc.Native.lib">
     <Error Condition="'$(OS)' != 'Windows_NT'" Text="KimiAlloc currently targets Windows x64." />
     <MakeDir Directories="$(NativeDir)" />
-    <Exec Command="pwsh -NoProfile -File Native/Build.ps1 -OutDir &quot;$(NativeDir)&quot; -Clang &quot;$(Clang)&quot;" />
+    <Exec Command="pwsh -NoProfile -File Native/Build.ps1 -Template &quot;$(Template)&quot; -OutDir &quot;$(NativeDir)&quot; -Clang &quot;$(Clang)&quot;" />
   </Target>
 </Project>

@@ -2,6 +2,9 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
   </PropertyGroup>
+  <ItemGroup Condition="'$(Allocator)' != 'Baseline'">
+    <Compile Remove="BaselineTests.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/KimiAlloc/KimiAlloc.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.0" />

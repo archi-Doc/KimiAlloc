@@ -7,5 +7,10 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
     <Clang Condition="'$(Clang)' == ''">clang</Clang>
+    <!-- The allocator the DLL is built from: Baseline, or the name of a file in Native/Candidates. Each has its own output. -->
+    <Allocator Condition="'$(Allocator)' == ''">Baseline</Allocator>
+    <BaseOutputPath>bin/$(Allocator)/</BaseOutputPath>
+    <BaseIntermediateOutputPath>obj/$(Allocator)/</BaseIntermediateOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

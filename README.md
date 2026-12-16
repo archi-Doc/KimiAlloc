@@ -30,7 +30,12 @@ dotnet run --project src/Benchmark -c Release --no-build -- 5
 ```
 
 The build produces `KimiAlloc.Native.dll` and its import library in
-`src/KimiAlloc/bin/Release/net10.0`. The native code uses O2 in both configurations.
+`src/KimiAlloc/bin/<allocator>/Release/net10.0`. The native code uses O2 in both configurations.
+
+The allocator is chosen at build time and is `Baseline` by default. Add `-p:Allocator=<Name>` to
+the build and test commands for `Native/Candidates/<Name>.ll.in`. Each allocator has its own output,
+so that several can be built and then measured together.
+
 After changing the toolchain, rebuild with `dotnet build -t:Rebuild -c Release`.
 
 ## Interface
@@ -84,13 +89,20 @@ Small blocks stay in per-class free lists after release. Above 256 KiB including
 the header, one page run up to 1 MiB can be cached. A process exit releases the heap.
 
 [HeapTests](tests/KimiAlloc.Tests/HeapTests.cs) covers alignment, non-overlap,
-boundary sizes, input guards and mixed lifetimes. BaselineTests separately pins
+boundary sizes, input guards and mixed lifetimes. [BaselineTests](tests/KimiAlloc.Tests/BaselineTests.cs) separately pins
 the current class boundaries, LIFO reuse and large-run cache behavior.
 
 ## Measurement
 
-The optional argument is the number of rounds (default 5). Each workload runs in a
-new process. The order rotates between rounds. The worker measures the native loop
+The optional arguments are the number of rounds (default 5), the allocators (default `Baseline`)
+and the workloads (default all), the last two separated by commas:
+
+```powershell
+dotnet run --project src/Benchmark -c Release --no-build -- 11 Baseline,Baseline,ThreadCache reuse24,list24
+```
+
+Build each allocator first. Naming one twice shows the noise. Each workload runs in a
+new process. The order of workloads and allocators rotates between rounds. The worker measures the native loop
 with QueryPerformanceCounter and checks the results. Process startup, memory sampling
 and CSV output are outside the timer. Timing includes DLL calls and the work listed below.
 
@@ -104,7 +116,7 @@ and CSV output are outside the timer. Timing includes DLL calls and the work lis
 | run300k | 100,000 immediate pairs of 300 KiB |
 | alternate300k600k | 5,000 immediate pairs alternating 300 and 600 KiB |
 
-The console shows medians. Each directory under `artifacts/benchmarks/` contains
+The console shows medians, and the minimum and maximum time. Each directory under `artifacts/benchmarks/` contains
 raw runs and binary hashes. Peak MiB is the absolute process peak commit.
 Retained +MiB is the change in private bytes from just before the loop to after
 all releases. Both include process overhead. Compare matching workloads on the same

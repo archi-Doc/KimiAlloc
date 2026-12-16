@@ -61,7 +61,7 @@ Every allocator satisfies all of these; a candidate never trades one for speed.
 | `README.md` | Build, interface, workloads and commands. |
 | `artifacts/` | Measurements and other evidence (Git-ignored). |
 
-Today the build supports only the baseline. The first candidate adds the choice of allocator to the build, the tests and the benchmark, in a separate commit before the candidate. The choice is made at build time, so the measured code contains no dispatch between allocators.
+The allocator is chosen at build time by the `Allocator` property, so the measured code contains no dispatch between allocators. Each allocator has its own output directory.
 
 # Workflow
 

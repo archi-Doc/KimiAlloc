@@ -1,8 +1,8 @@
-param([Parameter(Mandatory)][string] $OutDir, [string] $Clang = 'clang')
+param([Parameter(Mandatory)][string] $Template, [Parameter(Mandatory)][string] $OutDir, [string] $Clang = 'clang')
 $ErrorActionPreference = 'Stop'
 
 # Bind the hosted Windows ABI. No bare-metal reentry check is needed on this target.
-$heap = Get-Content -Raw -LiteralPath "$PSScriptRoot/HeapRuntime.ll.in"
+$heap = Get-Content -Raw -LiteralPath $Template
 $heap = $heap.Replace('{{__kimi_heap_allocate}}', 'define internal ptr @__kimi_heap_allocate(i64 %bytes) {')
 $heap = $heap.Replace('{{__kimi_heap_release}}', 'define internal i64 @__kimi_heap_release(ptr %block) {')
 $heap = $heap.Replace('{{allocation_calls}}', '')
