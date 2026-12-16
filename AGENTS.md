@@ -67,13 +67,22 @@ Today the build supports only the baseline. The first candidate adds the choice 
 
 1. **Design.** Write `docs/<NAME>.md`: the problem, layout, algorithms, invariants, size classes, worst-case retained memory, extension to threads, expected effects and rejected alternatives. Fix the acceptance criteria before measuring. Read the existing designs first and say what differs.
 2. **Review.** Someone who did not write the design reviews it before implementation: correctness of the invariants first, then the goals in order.
-3. **Implement** the candidate in its own file. When the design proves wrong, correct the design first.
+3. **Implement** the candidate in its own file, as [From C Prototype to LLVM IR](#from-c-prototype-to-llvm-ir) describes. When the design proves wrong, correct the design first.
 4. **Test.** Pass every contract test, then add tests for the candidate's own invariants and boundaries.
 5. **Benchmark** against the baseline under [Performance](#performance).
 6. **Decide.** Record the results and one verdict in the design document: adopted, rejected or revise, with the reason. Keep the document of a rejected candidate; remove its code once no comparison needs it.
 7. **Adopt.** The owner chooses the allocator. Moving it to Kimigayo is a separate change in that repository, under its own AGENTS and workflow, with its own measurements: inlined generated code there differs from DLL calls here. After it lands, it becomes the new baseline here.
 
 Improve one thing at a time, so that each measured effect has one cause.
+
+## From C Prototype to LLVM IR
+
+The optimizer treats hand-written IR and C alike, so equivalent IR runs as fast. Changing an algorithm is slower and riskier in IR, so settle the algorithm in C first.
+
+1. **Explore in C.** Try layouts, algorithms and policies in a C prototype with the same two functions. It is evidence, not source: keep it with its measurements under `artifacts/benchmarks/`, never in the build.
+2. **Write the settled algorithm in IR** from the design document, not by translating the prototype or committing compiler output. Bind constants such as class widths, batch sizes and shard counts from one table at build time; write structures as named types, so that a layout change has one place.
+3. **Compare the two.** Run the same tests and workloads on the IR and the prototype, built for the same target CPU, and compare the machine code of the common paths. Explain a difference before accepting the IR.
+4. **Optimize in the same order.** Show a change of algorithm or policy in C first, then move it to IR. Tune branches, attributes and instructions directly in IR.
 
 # Implementation Design
 
