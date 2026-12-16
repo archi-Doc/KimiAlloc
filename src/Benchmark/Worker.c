@@ -119,6 +119,7 @@ struct parallel {
     int pool;                            // the threads are 8 random ones of 64 live threads
 };
 
+static int parallel_threads;
 static uint32_t next_random(uint32_t *state) {
     *state = *state * 1664525u + 1013904223u;
     return *state >> 7;
@@ -190,6 +191,13 @@ static void p_churn(const parallel_case *c, int id) {
 static struct { _Alignas(64) void *volatile slot[RingSlots]; } rings[MaxThreads / 2];
 static void p_handover(const parallel_case *c, int id) {
     void *volatile *ring = rings[id / 2].slot;
+    if (parallel_threads == 1) {         // one thread in both parts: it fills the ring, then empties it
+        for (size_t i = 0; i < c->ops; i += RingSlots) {
+            for (size_t j = 0; j < RingSlots; ++j) touch(ring[j] = take(c->size));
+            for (size_t j = 0; j < RingSlots; ++j) drop(ring[j]);
+        }
+        return;
+    }
     for (size_t i = 0; i < c->ops; ++i) {
         void *volatile *slot = &ring[i % RingSlots];
         if (id % 2 == 0) {
@@ -224,7 +232,7 @@ static const parallel_case parallel_cases[] = {
     {"burst64x300HM", p_burst, 400000, .size = 64, .batch = 300, .hold = 20000, .vacated = 1},
     {"churn", p_churn, 800000, .size = 24}, {"reusePool", p_reuse, 1000000, .size = 24, .pool = 1},
     {"nestLPool", p_nest, 500000, .long_lived = 1, .pool = 1}, {"mixed1008Pool", p_mixed, 400000, .size = 1008, .pool = 1},
-    {"pc64", p_handover, 400000, .size = 64}, {"pc1000", p_handover, 400000, .size = 1000},
+    {"pc64", p_handover, 400 * RingSlots, .size = 64}, {"pc1000", p_handover, 400 * RingSlots, .size = 1000},
     {"fan24", p_fan, 300001, .size = 24}, {"fan64", p_fan, 200001, .size = 64}, {"fan1000", p_fan, 20001, .size = 1000},
     {"reuse300000", p_reuse, 200000, .size = 300000}, {"burst1000x10000", p_burst, 200000, .size = 1000, .batch = 10000}
 };
@@ -260,6 +268,7 @@ static LONGLONG ticks(void) {
 
 static size_t run_parallel(const parallel_case *c, int threads, LONGLONG *elapsed) {
     current = c;
+    parallel_threads = threads;
     if (c->vacated) {
         enum { Count = 64 * 1048 };
         void **blocks = malloc(Count * sizeof(void *));
@@ -453,7 +462,7 @@ static void print_names(void) {
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) puts(cases[i].name);
     for (size_t i = 0; i < sizeof(parallel_cases) / sizeof(parallel_cases[0]); ++i) {
         const parallel_case *c = &parallel_cases[i];
-        if (!c->pool && c->body != p_handover) printf("%s@1\n", c->name);
+        if (!c->pool) printf("%s@1\n", c->name);
         if (c->body == p_handover) printf("%s@2 parallel\n", c->name);
         printf("%s@8 parallel\n", c->name);
     }

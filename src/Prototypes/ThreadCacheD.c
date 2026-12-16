@@ -1,7 +1,7 @@
-// Prototype of a revision of docs/THREAD_CACHE.md that its section 9 reports on: ThreadCache.c with three changes.
+// Prototype of docs/THREAD_CACHE_D.md: ThreadCacheA.c with one change. The IR candidate is ThreadCacheD.
 //
-// A central shard keeps up to four full batches beside its Slabs and passes them on as they are, under the same lock. A thread
-// starts looking for free blocks at the shard it last borrowed from. New slots are linked after the central lock is released.
+// A central shard keeps up to four full batches beside its Slabs, under the same lock. A thread that gives up a batch leaves it
+// there as it is, and a thread that needs one takes it from there first, so that a batch is taken apart and built again less often.
 #include "Sharded.h"
 
 enum { CentralBatches = 4 };
@@ -11,9 +11,10 @@ enum { CentralBatches = 4 };
 // The first 32 bytes of a 4 KiB page. tag, page and shard do not change while the page is a Slab; the rest belongs to the holder
 // of the shard's central lock, or to the thread that took the Slab out of reach (give_back).
 typedef struct Slab {
-    u8 tag, page;   // class + 1; number of the page in its Region
-    u16 used, bump; // slots outside the central list; offset of the next uncarved slot
-    u8 shard, unused;
+    u8 tag, page; // class + 1; number of the page in its Region, written when the page is first used
+    u16 used;     // slots outside the central list. With an empty free list, also the number of the next slot never used
+    u16 unused0;
+    u8 shard, unused1;
     struct Slab *prev, *next; // ready list
     void *free;
 } Slab;
@@ -22,9 +23,9 @@ _Static_assert(sizeof(Slab) == SlabHeader, "");
 
 // The first page of a 1 MiB Region.
 typedef struct Region {
+    u8 *freed; // returned pages, linked at offset 8 so that tag and page survive
     struct Region *prev, *next;
-    u8 *freed;       // returned pages, linked at offset 8 so that tag and page survive
-    u32 fresh, used; // number of the next page never used; pages in use
+    u32 unused, used; // pages in use. Without returned pages, used + 1 is the next page never used
 } Region;
 
 // A thread's blocks of one class: spare is empty or a full batch.
@@ -38,17 +39,16 @@ typedef struct Record {
     u64 key;
     struct Record *next;
     Magazine magazine[Classes];
-    u32 donor; // the shard it last borrowed from
-    u8 padding[28];
+    u64 donor, padding[3]; // distance to the last donor minus one, initially zero
 } Record;
 
 _Static_assert(sizeof(Record) % 64 == 0, "");
 
 static CACHE_LINE struct {
     Lock lock;
-    u32 batches;                // full batches in list
+    u32 batches;                // how many of list are in use
     Slab *ready;                // Slabs with a free slot
-    void *list[CentralBatches]; // batches whose first block belongs to this shard
+    void *list[CentralBatches]; // full batches, each given up where its first block belongs
     u8 padding[16];
 } central[Shards][Classes];
 
@@ -66,18 +66,19 @@ _Static_assert(sizeof(group[0]) == 64, "");
 
 static Record *volatile buckets[256];
 
-#define PUSH(head, x) ((x)->prev = NULL, (x)->next = (head), (head) ? (head)->prev = (x) : NULL, (head) = (x))
+#define PUSH(head, x) ((x)->prev = NULL, (x)->next = (head), (head) ? (head)->prev = (x) : NULL, STORE_HINT(&(head), (x)))
 #define REMOVE(head, x)                                                                                                            \
-    ((x)->prev ? ((x)->prev->next = (x)->next) : ((head) = (x)->next), (x)->next ? (x)->next->prev = (x)->prev : NULL)
+    ((x)->prev ? (void)((x)->prev->next = (x)->next) : STORE_HINT(&(head), (x)->next),                                             \
+     (x)->next ? (x)->next->prev = (x)->prev : NULL)
 
 // ---- Pages of a shard
 
-static u8 *take_page(u32 q, u8 *number, How how) {
+static Slab *take_page(u32 q, How how) {
     if (!enter(&group[q].lock, how)) return NULL;
     Region *r = group[q].usable;
     if (!r) {
         if ((r = group[q].spare)) {
-            group[q].spare = r->next;
+            STORE_HINT(&group[q].spare, r->next);
             group[q].spares--;
         } else {
             int may_grow = how == Grow || (how == Own && group[q].regions == 0);
@@ -87,20 +88,22 @@ static u8 *take_page(u32 q, u8 *number, How how) {
             }
             group[q].regions++;
             r->freed = NULL;
-            r->fresh = 1;
             r->used = 0;
         }
         PUSH(group[q].usable, r);
     }
-    u8 *page = r->freed;
-    if (page)
-        r->freed = LINK(page + 8);
-    else
-        page = (u8 *)r + (u64)PageSize * r->fresh++;
-    if (++r->used == RegionPages) REMOVE(group[q].usable, r);
-    *number = (u8)((page - (u8 *)r) / PageSize);
+    u32 number = r->used + 1;
+    Slab *s = (Slab *)r->freed;
+    if (s) {
+        r->freed = LINK((u8 *)s + 8); // it keeps its own number
+    } else {
+        s = (Slab *)((u8 *)r + (u64)PageSize * number);
+        s->page = (u8)number;
+    }
+    r->used = number;
+    if (number == RegionPages) REMOVE(group[q].usable, r);
     unlock(&group[q].lock);
-    return page;
+    return s;
 }
 
 static int64_t give_page(Slab *s) {
@@ -114,7 +117,7 @@ static int64_t give_page(Slab *s) {
         REMOVE(group[q].usable, r);
         if (group[q].spares < SpareRegions) {
             r->next = group[q].spare;
-            group[q].spare = r;
+            STORE_HINT(&group[q].spare, r);
             group[q].spares++;
         } else {
             victim = r;
@@ -127,70 +130,63 @@ static int64_t give_page(Slab *s) {
 
 // ---- Central Slabs
 
-// Whether the shard looks as if it had free blocks of the class. A hint: nothing is locked.
-static int seems_free(u32 q, int c) {
-    return LOAD_HINT(&central[q][c].batches) || LOAD_HINT(&central[q][c].ready) || LOAD_HINT(&group[q].usable) ||
-           LOAD_HINT(&group[q].spare);
-}
-
-// A batch that shard q keeps, or a list of 1 to batch_size[c] blocks from one of its Slabs, or null.
+// A list of 1 to batch_size[c] blocks from one Slab of shard q, or null.
 static void *fetch_from(u32 q, int c, How how, u64 *count) {
     if (!enter(&central[q][c].lock, how)) return NULL;
-    if (central[q][c].batches) {
-        void *list = central[q][c].list[--central[q][c].batches];
+    u32 batches = central[q][c].batches;
+    if (batches) {
+        void *batch = central[q][c].list[batches - 1];
+        STORE_HINT(&central[q][c].batches, batches - 1);
         unlock(&central[q][c].lock);
         *count = batch_size[c];
-        return list;
+        return batch;
     }
     Slab *s = central[q][c].ready;
     if (!s) {
-        u8 number;
-        if (!(s = (Slab *)take_page(q, &number, how))) {
+        if (!(s = take_page(q, how))) {
             unlock(&central[q][c].lock);
             return NULL;
         }
         s->tag = (u8)(c + 1);
-        s->page = number;
         s->shard = (u8)q;
         s->used = 0;
-        s->bump = SlabHeader;
         s->free = NULL;
         PUSH(central[q][c].ready, s);
     }
+    u32 first = s->used, end = first + batch_size[c], i = first;
+    if (end > slots[c]) end = slots[c];
     void *list = NULL;
-    u32 taken = 0;
-    for (void *p; taken < batch_size[c] && (p = s->free); taken++) {
+    for (void *p; i < end && (p = s->free); i++) {
         s->free = LINK(p);
         LINK(p) = list;
         list = p;
     }
-    u32 fresh = slots[c] - s->used - taken; // slots never used, when the free list is empty
-    if (fresh > batch_size[c] - taken) fresh = batch_size[c] - taken;
-    u8 *start = (u8 *)s + s->bump;
-    s->bump += (u16)(fresh * width[c]);
-    taken += fresh;
-    s->used += (u16)taken;
-    if (s->used == slots[c]) REMOVE(central[q][c].ready, s);
+    s->used = (u16)end;
+    if (end == slots[c]) REMOVE(central[q][c].ready, s);
     unlock(&central[q][c].lock);
-    for (u32 i = 0; i < fresh; i++) {
-        void *p = start + i * width[c];
+
+    // If more slots are needed, the free list ran out at i. The reserved slots keep the page in use after unlocking.
+    for (; i < end; i++) {
+        void *p = (u8 *)s + SlabHeader + i * width[c];
         LINK(p) = list;
         list = p;
     }
-    *count = taken;
+    *count = end - first;
     return list;
 }
 
 static void *borrow(Record *r, u32 q, int c, How how, u64 *count) {
-    u32 start = r->donor;
-    for (u32 i = 0; i < Shards; i++) {
-        u32 t = (start + i) % Shards;
-        // Try skips a shard that looks empty. Wait must look under the lock: a Region moving from spare to usable between the loads
-        // of seems_free would make a shard with free pages look empty.
-        if (t == q || (how == Try && !seems_free(t, c))) continue;
+    for (u32 i = 0; i < Shards - 1; i++) {
+        u32 d = ((u32)r->donor + i) % (Shards - 1);
+        u32 t = (q + 1 + d) % Shards;
+        // Try skips a shard that looks empty. Wait must look under the lock: a Region moving from spare to usable between these
+        // loads would make a shard with free pages look empty.
+        if (how == Try && !LOAD_HINT(&central[t][c].batches) && !LOAD_HINT(&central[t][c].ready) && !LOAD_HINT(&group[t].usable) &&
+            !LOAD_HINT(&group[t].spare))
+            continue;
         void *list = fetch_from(t, c, how, count);
         if (list) {
-            r->donor = t;
+            r->donor = d;
             return list;
         }
     }
@@ -198,7 +194,7 @@ static void *borrow(Record *r, u32 q, int c, How how, u64 *count) {
 }
 
 static void *fetch(Record *r, int c, u64 *count) {
-    u32 q = hash_id(r->key, 4);
+    u32 q = hash_id(thread_id(), 4);
     void *list;
     if ((list = fetch_from(q, c, Own, count))) return list;
     if ((list = borrow(r, q, c, Try, count))) return list;
@@ -206,15 +202,18 @@ static void *fetch(Record *r, int c, u64 *count) {
     return borrow(r, q, c, Wait, count);
 }
 
-// Gives a full batch to the shard of its first block, as it is. False when the shard keeps enough.
-static int keep_batch(int c, void *list) {
-    u32 q = ((Slab *)PAGE_OF(list))->shard;
+// Leaves a full batch with the shard of its first block. False when the shard already keeps enough.
+static int keep_batch(int c, void *batch) {
+    u32 q = ((Slab *)PAGE_OF(batch))->shard;
     if (LOAD_HINT(&central[q][c].batches) == CentralBatches) return 0;
     lock(&central[q][c].lock);
-    int kept = central[q][c].batches < CentralBatches;
-    if (kept) central[q][c].list[central[q][c].batches++] = list;
+    u32 batches = central[q][c].batches;
+    if (batches < CentralBatches) {
+        central[q][c].list[batches] = batch;
+        STORE_HINT(&central[q][c].batches, batches + 1);
+    }
     unlock(&central[q][c].lock);
-    return kept;
+    return batches < CentralBatches;
 }
 
 // Returns a list of at most batch_size[c] blocks. It is first cut, without a lock, into runs of blocks of one page, so that many
@@ -300,7 +299,7 @@ static NOINLINE Record *new_record(void) {
     next += sizeof(Record);
     unlock(&record_lock);
     r->key = id;
-    r->donor = (hash_id(id, 4) + 1) % Shards;
+    r->donor = 0;
     for (int c = 0; c < Classes; c++) r->magazine[c] = (Magazine){0}; // pages are not zero on every platform
     Record *volatile *bucket = &buckets[hash_id(id, 8)];
     Record *head = LOAD_HINT(bucket);
