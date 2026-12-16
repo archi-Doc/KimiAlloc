@@ -51,10 +51,11 @@ Every allocator satisfies all of these; a candidate never trades one for speed.
 | Path | Contents |
 | --- | --- |
 | `src/KimiAlloc/Native/HeapRuntime.ll.in` | The baseline: a byte-for-byte copy of Kimigayo's allocator. Do not edit it. Replace it only by a newer Kimigayo version, in its own commit, recording the source revision and hash in README. |
-| `src/KimiAlloc/Native/Candidates/<Name>.ll.in` | One file per candidate allocator (planned: create it with the first candidate). |
+| `src/KimiAlloc/Native/Candidates/<Name>.ll.in` | One file per candidate allocator. |
 | `src/KimiAlloc/Native/Windows.ll`, `Api.ll`, `KimiAlloc.h` | The platform functions (pages and thread identity) and the public native interface, shared by every allocator. |
 | `src/KimiAlloc/Native/Build.ps1` | Binds the template's markers and builds the DLL. |
 | `src/KimiAlloc/Heap.cs` | The .NET interface to the DLL. |
+| `src/Prototypes/` | The C prototype of each design, to be read: `<Name>.c`, with what they share in `Common.h` and `Medium.h`. Not part of any build. |
 | `src/Benchmark/` | `Worker.c` holds the native workloads; `Program.cs` runs each in a new process and records the results. |
 | `tests/KimiAlloc.Tests/` | `HeapTests` checks the contract for every allocator; `BaselineTests` pins the baseline's own policy. |
 | `docs/` | One design document per candidate, with its measured results and verdict. `MT_COMMON.md` holds what the multithreaded candidates share. |
@@ -79,7 +80,7 @@ Improve one thing at a time, so that each measured effect has one cause.
 
 The optimizer treats hand-written IR and C alike, so equivalent IR runs as fast. Changing an algorithm is slower and riskier in IR, so settle the algorithm in C first.
 
-1. **Explore in C.** Try layouts, algorithms and policies in a C prototype with the same two functions. It is evidence, not source: keep it with its measurements under `artifacts/benchmarks/`, never in the build.
+1. **Explore in C.** Try layouts, algorithms and policies in a C prototype with the same two functions. Save its source in `src/Prototypes/<Name>.c`, formatted and commented so that the owner can follow the algorithm by reading it, and begin it with the design it belongs to and its state. Update it when the settled algorithm changes. Keep the exact measured variants with their results under `artifacts/benchmarks/`. No build uses a prototype.
 2. **Write the settled algorithm in IR** from the design document, not by translating the prototype or committing compiler output. Bind constants such as class widths, batch sizes and shard counts from one table at build time; write structures as named types, so that a layout change has one place.
 3. **Compare the two.** Run the same tests and workloads on the IR and the prototype, built for the same target CPU, and compare the machine code of the common paths. Explain a difference before accepting the IR.
 4. **Optimize in the same order.** Show a change of algorithm or policy in C first, then move it to IR. Tune branches, attributes and instructions directly in IR.
