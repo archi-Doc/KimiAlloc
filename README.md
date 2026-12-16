@@ -4,6 +4,8 @@ KimiAlloc is a standalone Windows x64 development solution for the allocator use
 Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
 There is no dependency on a Kimigayo checkout.
 
+The [Slab allocator design](docs/SLAB_ALLOCATOR.md) describes the proposed page layout, reclamation policy and validation plan in Japanese.
+
 ## Build and test
 
 Use an x64 Windows shell with .NET 10 SDK or later, the .NET 10 runtime, PowerShell 7,
