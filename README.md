@@ -62,7 +62,8 @@ handles zero separately without calling the heap. C or C++ consumers include
 [Kimigayo 00d84dbc](https://github.com/archi-Doc/Kimigayo/tree/00d84dbcbd94ebd2b57f88a29ec97f043590e96d)
 under the [MIT license](LICENSE). The original SHA-256 is
 `08B99E3796B58B37431923EC8311C9373D7D4141B135E991A1C77B9BE4431789`.
-Edit this template to experiment with allocation policy. Native/Build.ps1 binds
+It is the baseline that candidate allocators are measured against, so do not edit it;
+[AGENTS.md](AGENTS.md#files) states where candidates go. Native/Build.ps1 binds
 the internal signatures and combines the template with Windows.ll (the two
 page functions from WindowsPlatform.ll.in) and Api.ll (the public ABI) in obj/.
 
