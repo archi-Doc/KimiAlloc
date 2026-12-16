@@ -116,6 +116,19 @@ and CSV output are outside the timer. Timing includes DLL calls and the work lis
 | run300k | 100,000 immediate pairs of 300 KiB |
 | alternate300k600k | 5,000 immediate pairs alternating 300 and 600 KiB |
 
+The workloads for multithreaded allocators follow [section 8 of the common design](docs/MT_COMMON.md#8-ééçÏÇ∆ë™íË),
+where the list is fixed. `Worker.exe --list` prints every name.
+
+- **Parallel.** The suffix `@8` is the number of threads, each on its own performance core. Every thread does
+  the same number of pairs, and the time is that of one thread's pair. `L`, `H` and `M` are the conditions of
+  section 8, `Pool` means 8 random threads of 64 live ones, `pc` hands blocks from one thread to another, and
+  `fan` releases blocks that the main thread allocated.
+- **Retention.** `threads`, `scatter`, `pin`, `survivors` and `medium` are read by their retained memory;
+  their time includes starting threads.
+
+`Baseline` is not thread-safe, so it skips the workloads that call the allocator from several threads at once.
+A timed workload with one thread stays on one performance core.
+
 The console shows medians, and the minimum and maximum time. Each directory under `artifacts/benchmarks/` contains
 raw runs and binary hashes. Peak MiB is the absolute process peak commit.
 Retained +MiB is the change in private bytes from just before the loop to after
