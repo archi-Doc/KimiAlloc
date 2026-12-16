@@ -13,8 +13,9 @@ The proposed designs are in Japanese; none is implemented yet.
 | [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
 | [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
 | [Thread cache](docs/THREAD_CACHE.md) | Multiple | Per-thread lists over locked central slabs |
+| [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | Slabs in 16 shards, each class of a shard behind its own lock |
 
-The last three share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.
+The last four share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.
 
 ## Build and test
 
