@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+    <File Path="Directory.Build.props" />
+    <File Path="global.json" />
+  </Folder>
+  <Project Path="src/KimiAlloc/KimiAlloc.csproj" />
+  <Project Path="src/Benchmark/Benchmark.csproj" />
+  <Project Path="tests/KimiAlloc.Tests/KimiAlloc.Tests.csproj" />
+</Solution>

@@ -1,0 +1,2 @@
+* text=auto eol=lf
+src/KimiAlloc/Native/HeapRuntime.ll.in -text

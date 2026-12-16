@@ -1,0 +1,97 @@
+# KimiAlloc
+
+KimiAlloc is a standalone Windows x64 development solution for the allocator used by
+Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
+There is no dependency on a Kimigayo checkout.
+
+## Build and test
+
+Use an x64 Windows shell with .NET 10 SDK or later, the .NET 10 runtime, PowerShell 7,
+Clang and LLD on PATH, the MSVC x64 build tools and the Windows SDK.
+The baseline was built with .NET SDK 11.0.100 and LLVM 22.1.8.
+
+```powershell
+dotnet build KimiAlloc.slnx -c Release
+dotnet test --solution KimiAlloc.slnx -c Release --no-build
+dotnet run --project src/Benchmark -c Release --no-build -- 5
+```
+
+The build produces `KimiAlloc.Native.dll` and its import library in
+`src/KimiAlloc/bin/Release/net10.0`. The native code uses O2 in both configurations.
+After changing the toolchain, rebuild with `dotnet build -t:Rebuild -c Release`.
+
+## Interface
+
+Serialize calls across the entire process. The heap has shared mutable state and no locks.
+Each live pointer must be returned exactly once to the DLL that allocated it. Memory is
+uninitialized. Invalid frees and access after release are undefined.
+
+```csharp
+using KimiAlloc;
+
+unsafe
+{
+    void* p = Heap.Alloc(24);
+    if (p == null) throw new OutOfMemoryException();
+    try
+    {
+        new Span<byte>(p, 24).Clear();
+    }
+    finally
+    {
+        Heap.Free(p);
+    }
+}
+```
+
+| .NET | Native C | Contract |
+| --- | --- | --- |
+| `Heap.Alloc(nuint)` | `kimi_alloc(size_t)` | 16-byte aligned storage, or null on failure or a request above INT64_MAX. Zero takes the minimum block. |
+| `Heap.Free(void*)` | `kimi_free(void*)` | Null is a no-op. Native returns -1 on success or the Windows error code. The managed call throws Win32Exception for an OS failure. |
+
+The zero-size policy matches the internal heap. Kimigayo's higher-level Raw.allocate
+handles zero separately without calling the heap. C or C++ consumers include
+[the header](src/KimiAlloc/Native/KimiAlloc.h) and link KimiAlloc.Native.lib.
+
+## Source and tests
+
+[HeapRuntime.ll.in](src/KimiAlloc/Native/HeapRuntime.ll.in) was copied byte-for-byte from
+`src/Kimi/Compiler/Backend/HeapRuntime.ll.in` at
+[Kimigayo 00d84dbc](https://github.com/archi-Doc/Kimigayo/tree/00d84dbcbd94ebd2b57f88a29ec97f043590e96d)
+under the [MIT license](LICENSE). The original SHA-256 is
+`08B99E3796B58B37431923EC8311C9373D7D4141B135E991A1C77B9BE4431789`.
+Edit this template to experiment with allocation policy. Native/Build.ps1 binds
+the internal signatures and combines the template with Windows.ll (the two
+page functions from WindowsPlatform.ll.in) and Api.ll (the public ABI) in obj/.
+
+The baseline uses 14 power-of-two classes, a 16-byte header and 1 MiB regions.
+Small blocks stay in per-class free lists after release. Above 256 KiB including
+the header, one page run up to 1 MiB can be cached. A process exit releases the heap.
+
+[HeapTests](tests/KimiAlloc.Tests/HeapTests.cs) covers alignment, non-overlap,
+boundary sizes, input guards and mixed lifetimes. BaselineTests separately pins
+the current class boundaries, LIFO reuse and large-run cache behavior.
+
+## Measurement
+
+The optional argument is the number of rounds (default 5). Each workload runs in a
+new process. The order rotates between rounds. The worker measures the native loop
+with QueryPerformanceCounter and checks the results. Process startup, memory sampling
+and CSV output are outside the timer. Timing includes DLL calls and the work listed below.
+
+| Workload | Allocation and release pairs per process |
+| --- | --- |
+| reuse24 | 2,000,000 immediate pairs of 24 bytes |
+| list24 | Build and drain a doubly linked list of 1,000,000 nodes, checking FIFO order |
+| change24to56 | list24 followed by 500,000 nodes of 56 bytes in the same process |
+| mixed1to300 | 1,000,000 deterministic sizes in a 64-slot ring |
+| growth | 20,000 sequences doubling from 32 bytes to 128 KiB, acquiring the new block before releasing the old one, without copying |
+| run300k | 100,000 immediate pairs of 300 KiB |
+| alternate300k600k | 5,000 immediate pairs alternating 300 and 600 KiB |
+
+The console shows medians. Each directory under `artifacts/benchmarks/` contains
+raw runs and binary hashes. Peak MiB is the absolute process peak commit.
+Retained +MiB is the change in private bytes from just before the loop to after
+all releases. Both include process overhead. Compare matching workloads on the same
+machine and toolchain. These times include native DLL calls and cannot be directly
+compared with an inlined allocator in a Kimigayo program.
