@@ -9,6 +9,7 @@ The proposed designs are in Japanese; none is implemented yet.
 | Design | Threads | Idea |
 | --- | --- | --- |
 | [Slab A](docs/SLAB_ALLOCATOR.md), [Slab B](docs/SLAB_ALLOCATOR_B.md) | Single | Page layout and reclamation |
+| [Boundary bitmaps](docs/BOUNDARY_BITMAPS.md) | Multiple | Track live starts and ends to merge adjacent holes across sizes |
 | [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
 | [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
 | [Thread cache](docs/THREAD_CACHE.md) | Multiple | Per-thread lists over locked central slabs |
