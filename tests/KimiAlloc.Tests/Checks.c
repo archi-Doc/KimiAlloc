@@ -270,11 +270,12 @@ static void handover(void) {
     REQUIRE(held <= settled);
 }
 
+static uint32_t short_size; // 0: 8 to 1,000 bytes
 static DWORD WINAPI short_lived(void *argument) {
     int count = (int)(uintptr_t)argument;
     void **blocks = malloc((size_t)count * sizeof(void *));
     REQUIRE(blocks);
-    share all = {blocks, count, 0};
+    share all = {blocks, count, short_size};
     take_share(&all);
     shuffle(blocks, count, GetCurrentThreadId());
     drop_share(&all);
@@ -513,7 +514,8 @@ static void stress(int threads, int rounds) {
 }
 
 // Section 7 of docs/THREAD_CACHE.md: the pages held in the second half of the repetitions stay near those of the first. Not a unit test.
-static void repeat(int times, int threads, int count) {
+static void repeat(int times, int threads, int count, int size) {
+    short_size = (uint32_t)size;
     uint64_t first = 0, second = 0;
     for (int i = 0; i < times; ++i) {
         sequence(threads, count);
@@ -530,7 +532,7 @@ int main(int argc, char **argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     if (argc < 2) return 2;
     const char *name = argv[1];
-    int a = argc > 2 ? atoi(argv[2]) : 0, b = argc > 3 ? atoi(argv[3]) : 0, c = argc > 4 ? atoi(argv[4]) : 0;
+    int a = argc > 2 ? atoi(argv[2]) : 0, b = argc > 3 ? atoi(argv[3]) : 0, c = argc > 4 ? atoi(argv[4]) : 0, d = argc > 5 ? atoi(argv[5]) : 0;
     if (!strcmp(name, "sizes")) sizes();
     else if (!strcmp(name, "batches")) batches();
     else if (!strcmp(name, "shards")) shards();
@@ -545,7 +547,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "no_release")) no_release();
     else if (!strcmp(name, "wait_for_pages")) wait_for_pages();
     else if (!strcmp(name, "stress")) stress(a, b);
-    else if (!strcmp(name, "repeat")) repeat(a, b, c);
+    else if (!strcmp(name, "repeat")) repeat(a, b, c, d);
     else return 2;
     printf("%s: held %llu KiB, peak %llu KiB\n", name, held / 1024, held_peak / 1024);
     return 0;

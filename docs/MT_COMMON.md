@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 案1 | [SHARDED_LISTS.md](SHARDED_LISTS.md) | 空きリストを分割し、リストの先頭の値をロックに兼用する | 再設計が必要 |
 | 案3 | [PAGE_OWNERSHIP.md](PAGE_OWNERSHIP.md) | スレッドは使用中のページだけを所有し、使い切ったら手放す | 分割を試すまで進めない |
-| 案4 | [THREAD_CACHE.md](THREAD_CACHE.md) | スレッドごとのキャッシュと、16 組に分けた中央の Slab | **第一候補** |
+| 案4 | [THREAD_CACHE.md](THREAD_CACHE.md) | スレッドごとのキャッシュと、16 組に分けた中央の Slab | **第一候補。** [実装して測定した](THREAD_CACHE.md#11-実装の結果と判定) |
 | シャード Slab | [SHARDED_SLAB.md](SHARDED_SLAB.md) | Slab を 16 組に分け、組とクラスごとのロックで守る | 保留 |
 
 単一スレッド用の [A案](SLAB_ALLOCATOR.md)・[B案](SLAB_ALLOCATOR_B.md) との違いは、呼び出し側の直列化を求めないことである。
