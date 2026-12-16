@@ -12,8 +12,8 @@ The proposed designs are in Japanese; none is implemented yet.
 | [Boundary bitmaps](docs/BOUNDARY_BITMAPS.md) | Multiple | Track live starts and ends to merge adjacent holes across sizes |
 | [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
 | [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
-| [Thread cache](docs/THREAD_CACHE.md) | Multiple | Per-thread lists over 16 shards of central slabs |
-| [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | Slabs in 16 shards, with a lock for each class and for the pages of a shard |
+| [Thread cache](docs/THREAD_CACHE.md) | Multiple | **First candidate.** Per-thread lists over 16 shards of central slabs |
+| [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | On hold. Slabs in 16 shards, with a lock for each class and for the pages of a shard |
 
 The last four share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.
 
