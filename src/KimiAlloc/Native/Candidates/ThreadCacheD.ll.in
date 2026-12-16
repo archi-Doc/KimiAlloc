@@ -1,5 +1,6 @@
 ; ThreadCacheD (docs/THREAD_CACHE_D.md): heap blocks over the platform layer's pages, for any number of threads. Both routines
 ; may be called by several threads at once. No OS call and no C runtime: pages come from __kimi_pages, the thread from __kimi_thread_id.
+; For x64 only, because of the pause instruction.
 ;
 ; Blocks. A block is payload only. The first byte of its 4 KiB page tells its kind, and no write changes it while the block is live:
 ;   1 to 22   class + 1 of a Slab: one page, a 32-byte header and slots of the class's width (16 to 1,008 bytes)
@@ -33,7 +34,7 @@
 %Central = type { i32, i32, ptr, [4 x ptr], [16 x i8] }      ; lock, number of batches, ready, batches
 %Group = type { i32, i32, ptr, ptr, i32, [36 x i8] }         ; lock, Regions, usable, spare, Regions in spare
 %Medium = type { i32, ptr, [48 x i8] }                       ; lock, free blocks
-%Run = type { ptr, ptr, i32 }                                ; first and last block, count
+%Run = type { ptr, ptr, i16 }                                ; first and last block, count
 
 ; From the table of widths in Build.ps1. The class of a size is at (size + 15) / 16; a batch is at most 4 KiB and 32 blocks.
 @__kimi_heap_class = internal unnamed_addr constant {{class_of}}, align 16
@@ -260,7 +261,8 @@ failed:
   ret ptr null
 }
 
-; The thread's active list is full, or it has no record: the full list becomes the spare, and the spare goes back to the central lists.
+; The thread's active list is full, or it has no record: the full list becomes the spare. The old spare stays
+; whole with the shard of its first block if that has room, and otherwise goes back to its Slabs.
 define internal i64 @__kimi_heap_spill(ptr %known, i64 %class, ptr %block) noinline nounwind {
 entry:
   store ptr null, ptr %block, align 16
@@ -321,7 +323,8 @@ done:
 ;   2 Grow  waits and asks the OS
 ;   3 Wait  after the OS failed: waits, does not ask the OS
 
-; 1 to a batch of linked blocks of one Slab and their number, or null: in the order above, so that free space anywhere comes before the OS.
+; A kept batch, or 1 to a batch of linked blocks of one Slab, and their number; or null. In the order above, so that free space anywhere
+; comes before the OS.
 define internal ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %count_at) nounwind {
 entry:
   %own = call i64 @__kimi_heap_shard()

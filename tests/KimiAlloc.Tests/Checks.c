@@ -315,7 +315,7 @@ static void shards(void) {
         for (int w = 0; w < Workers; ++w) finish(w + 4);
         if (round == 29) settled = held_peak;
     }
-    REQUIRE(apart >= 30);                                    // a thread may also borrow, or get a batch of mixed blocks
+    REQUIRE(apart >= 50);                                    // a thread may also borrow, or get a batch of mixed blocks
     REQUIRE(held_peak <= settled + 2 * MiB);
 }
 
@@ -530,20 +530,25 @@ static void no_pages(void) {
     on(b, drop_share, &many);
 }
 
-// The layer fails to release a run: that release reports the error once, and everything else goes on.
+// The layer fails to release a run: the release that met it reports the error once, and everything else goes on. Blocks released in the
+// order in which they were taken return whole pages at once; in random order, a page returns with its last block.
 static void no_release(void) {
     enum { Count = 20 * 255 * 4 };
     static void *blocks[Count];
     share all = {blocks, Count, 1000};
-    take_share(&all);
-    refuse_release = 1;
-    int errors = 0;
-    for (int i = 0; i < Count; ++i) {
-        int64_t error = kimi_free(blocks[i]);
-        REQUIRE(error == -1 || error == PagesError);
-        errors += error == PagesError;
+    for (int scattered = 0; scattered < 2; ++scattered) {
+        take_share(&all);
+        if (scattered) shuffle(blocks, Count, 5);
+        refuse_release = 1;
+        LONG before = refused_releases;
+        for (int i = 0; i < Count; ++i) {
+            LONG refused_before = refused_releases;
+            REQUIRE(kimi_free(blocks[i]) == (refused_releases == refused_before ? -1 : PagesError));
+        }
+        REQUIRE(refused_releases > before);
+        refuse_release = 0;
     }
-    REQUIRE(refused_releases > 0 && errors > 0 && errors <= refused_releases);
+    refuse_release = 1;
     void *large = take(2 * MiB);
     REQUIRE(kimi_free(large) == PagesError);
     refuse_release = 0;
@@ -675,6 +680,72 @@ static void kept(int k) {
     }
 }
 
+// The number of blocks that comes with a kept batch. Actor 2 gets a batch, takes one block of it and releases n + 2: its first list is full
+// after one of them, its second after n more, so that it gives up exactly one full batch. With a wrong number it would give up none,
+// or one of another length. A page of 31 slots gives a short list where no batch is kept, so that class is left out.
+static void take_first(void *result) { *(void **)result = take(pile_size); }
+static void drop_one(void *block) { drop(block); }
+static void batch_count(void) {
+    free_regions();
+    for (int c = 0; c < 22; ++c) {
+        int n = batch_of(widths[c]);
+        if (capacity_of(widths[c]) < n) continue;
+        pile_size = widths[c];
+        on(0, take_all, (void *)0);
+        on(1, drop_part, &(part){3 * n, 1});                 // two batches stay with actor 1
+        void *one;
+        on(2, take_first, &one);
+        for (int i = 3 * n; i < 4 * n + 2; ++i) {
+            on(2, drop_one, pile[0].blocks[i]);
+            pile[0].blocks[i] = NULL;
+        }
+        on(1, take_all, (void *)1);
+        REQUIRE(pile[1].count == 3 * n);
+        on(2, drop_one, one);
+        on(1, drop_pile, (void *)1);
+        on(0, drop_pile, (void *)0);
+    }
+}
+
+// Threads give up and take batches of one class at the same time, so that some find a shard full only under its lock. No page is added
+// and no other class takes one: in the end, the threads together must get as many blocks as before. Not for 1,000 bytes, of which actor 3
+// has blocks in its cache.
+static void give_and_take(void *argument) {
+    share *s = argument;
+    uint32_t state = (uint32_t)(uintptr_t)s->blocks;
+    int live = s->count;
+    for (int turn = 0; turn < 3000; ++turn) {
+        int count = 1 + (int)(next_random(&state) % (12u * (uint32_t)batch_of((int)s->size)));
+        while (count-- && live) drop(s->blocks[--live]);
+        for (void *p; live < s->count && (p = kimi_alloc(s->size)); ) s->blocks[live++] = p;
+    }
+    while (live) drop(s->blocks[--live]);
+}
+
+static int taken_again;
+static void take_again(void *unused) {
+    (void)unused;
+    while (kimi_alloc(pile_size)) ++taken_again;
+}
+
+static void conserved(int size) {
+    free_regions();                                          // also the records of actors 0 to 3
+    pile_size = (uint32_t)size;
+    on(0, take_all, (void *)0);
+    static void *copies[4][200000];
+    int count = pile[0].count / 4;
+    REQUIRE(count <= 200000);
+    share quarter[4];
+    for (int i = 0; i < 4; ++i) {
+        memcpy(copies[i], pile[0].blocks + i * count, (size_t)count * sizeof(void *));
+        quarter[i] = (share){copies[i], count, (uint32_t)size};
+    }
+    for (int i = 0; i < 4; ++i) begin(i, give_and_take, &quarter[i]);
+    for (int i = 0; i < 4; ++i) finish(i);
+    for (int i = 0; i < 4; ++i) on(i, take_again, NULL);
+    REQUIRE(taken_again == 4 * count);
+}
+
 // Batches hold single blocks of pages whose other blocks are released. Another class may use every free page, but none of these.
 static void kept_pages(void) {
     free_regions();
@@ -699,6 +770,7 @@ static void kept_pages(void) {
 }
 
 // The only free blocks are three batches, of which the mover always takes two and returns them. Another thread must get a block.
+// Where a shard keeps no batches, they are whole free pages, and wait_for_pages tells more.
 static void move_batches(void *unused) {
     (void)unused;
     void *p[16];
@@ -730,6 +802,37 @@ static void wait_for_batch(void) {
     stop = 1;
     finish(0);
     REQUIRE(p);
+}
+
+// One of two free medium blocks in a's shard is always free, while a takes and returns the other. b must find it after the layer fails.
+static void move_medium(void *unused) {
+    (void)unused;
+    while (!stop) {
+        drop(take(100000));
+        InterlockedIncrement(&turns);
+    }
+}
+
+static void wait_for_medium(void) {
+    int a, b;
+    different_shards(&a, &b);
+    void *two[2], *p;
+    wanted = 100000;
+    for (int i = 0; i < 2; ++i) on(a, take_wanted, &two[i]);
+    REQUIRE(two[0] && two[1]);
+    refuse_pages = 1;
+    pile_size = 100000;
+    on(b, take_all, (void *)0);                              // all others
+    for (int i = 0; i < 2; ++i) on(a, drop_one, two[i]);
+    begin(a, move_medium, NULL);
+    while (turns < 50) YieldProcessor();
+    for (int i = 0; i < 1000; ++i) {
+        on(b, take_wanted, &p);
+        REQUIRE(p);
+        on(b, drop_one, p);
+    }
+    stop = 1;
+    finish(a);
 }
 
 // Threads exchange blocks of many sizes and check every byte. All of them start on an empty heap.
@@ -794,7 +897,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "wait_for_pages")) wait_for_pages();
     else if (!strcmp(name, "kept")) kept(a);
     else if (!strcmp(name, "kept_pages")) kept_pages();
+    else if (!strcmp(name, "batch_count")) batch_count();
+    else if (!strcmp(name, "conserved")) conserved(a);
     else if (!strcmp(name, "wait_for_batch")) wait_for_batch();
+    else if (!strcmp(name, "wait_for_medium")) wait_for_medium();
     else if (!strcmp(name, "stress")) stress(a, b);
     else if (!strcmp(name, "repeat")) repeat(a, b, c, d);
     else return 2;
