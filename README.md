@@ -4,7 +4,16 @@ KimiAlloc is a standalone Windows x64 development solution for the allocator use
 Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
 There is no dependency on a Kimigayo checkout.
 
-The [Slab allocator design](docs/SLAB_ALLOCATOR.md) describes the proposed page layout, reclamation policy and validation plan in Japanese.
+The proposed designs are in Japanese; none is implemented yet.
+
+| Design | Threads | Idea |
+| --- | --- | --- |
+| [Slab A](docs/SLAB_ALLOCATOR.md), [Slab B](docs/SLAB_ALLOCATOR_B.md) | Single | Page layout and reclamation |
+| [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
+| [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
+| [Thread cache](docs/THREAD_CACHE.md) | Multiple | Per-thread lists over locked central slabs |
+
+The last three share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.
 
 ## Build and test
 
