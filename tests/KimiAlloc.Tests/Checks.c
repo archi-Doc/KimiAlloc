@@ -208,6 +208,83 @@ static void batches(void) {
     }
 }
 
+// Include a short final batch (16-byte slots reach 254) and classes where even the first batch exceeds capacity.
+static void slab_limits(void) {
+    void *blocks[256];
+    for (int c = 0; c < 22; ++c) {
+        int capacity = capacity_of(widths[c]);
+        for (int i = 0; i <= capacity; ++i) {
+            blocks[i] = take_marked(widths[c], (uint32_t)i);
+            REQUIRE(((uintptr_t)blocks[i] / 4096 == (uintptr_t)blocks[0] / 4096) == (i < capacity));
+        }
+        for (int i = 0; i <= capacity; ++i) {
+            REQUIRE(((uint32_t *)blocks[i])[1] == (uint32_t)i);
+            drop_marked(blocks[i]);
+        }
+    }
+}
+
+// The first refill issues slots 31 down to 0. Return only slots 4 down to 0 to the central list, using another shard's blocks
+// to push them out of the releasing thread's cache. Starting new slots at 27 instead of 32 would overwrite live blocks.
+static void mixed_refill(void) {
+    int a, b;
+    different_shards(&a, &b);
+    void *blocks[63], *other[60];
+    share first = {blocks, 32, 64}, filler = {other, 60, 64};
+    on(a, take_share, &first);
+    on(b, take_share, &filler);
+    for (int i = 0; i < 27; ++i) memset(blocks[i], i + 1, 64);
+    for (int i = 27; i < 32; ++i) drop_marked(blocks[i]);
+    drop_share(&filler);
+    share rest = {blocks + 27, 36, 64};
+    on(a, take_share, &rest);
+    for (int i = 0; i < 63; ++i) {
+        REQUIRE((uintptr_t)blocks[i] / 4096 == (uintptr_t)blocks[0] / 4096);
+        for (int j = 0; j < i; ++j) REQUIRE(blocks[i] != blocks[j]);
+    }
+    for (int i = 0; i < 27; ++i) {
+        for (int j = 0; j < 64; ++j) REQUIRE(((uint8_t *)blocks[i])[j] == i + 1);
+        drop(blocks[i]);
+    }
+    drop_share(&rest);
+}
+
+// Fill two Regions. Flush the first to the spare list, then fill it with another class while the page layer refuses growth.
+// Its recycled pages are taken in reverse order, so their original page numbers differ from the number now in use.
+static void recycled_pages(void) {
+    enum { Pages = 255, PerRegion = Pages * 4 };
+    void *blocks[2 * PerRegion], *reused[Pages * 5];
+    for (int i = 0; i < 2 * PerRegion; ++i) blocks[i] = take_marked(1000, (uint32_t)i);
+    char *first = run_of(blocks[0]);
+    REQUIRE(run_of(blocks[PerRegion]) != first);
+    for (int i = 0; i < PerRegion + 8; ++i) drop_marked(blocks[i]);
+    refuse_pages = 1;
+    for (int i = 0; i < Pages * 5; ++i) {
+        reused[i] = take_marked(800, (uint32_t)i);
+        REQUIRE(run_of(reused[i]) == first);
+    }
+    REQUIRE(kimi_alloc(800) == NULL);
+    for (int i = 0; i < Pages * 5; ++i) drop_marked(reused[i]);
+    for (int i = PerRegion + 8; i < 2 * PerRegion; ++i) drop_marked(blocks[i]);
+    refuse_pages = 0;
+}
+
+// Each actor took a full page of four 1,000-byte blocks, including the three in its cache. Exhaust all other pages twice.
+// The second scan starts at the previous donor and must wrap to find earlier shards. No Region can go away between scans.
+static void borrow_all(void) {
+    int a, b;
+    different_shards(&a, &b);
+    int pages = (int)(held / MiB) * 255 - MaxActors;
+    static void *blocks[MaxActors * 255 * 5];
+    share all = {blocks, pages * capacity_of(800), 800};
+    refuse_pages = 1;
+    for (int round = 0; round < 2; ++round) {
+        on(a, take_share, &all);
+        on(a, drop_share, &all);
+    }
+    refuse_pages = 0;
+}
+
 // Batches with blocks of two shards, in several orders, and returned by several threads at once.
 static void shards(void) {
     enum { Each = 4000, Workers = 8 };
@@ -535,6 +612,10 @@ int main(int argc, char **argv) {
     int a = argc > 2 ? atoi(argv[2]) : 0, b = argc > 3 ? atoi(argv[3]) : 0, c = argc > 4 ? atoi(argv[4]) : 0, d = argc > 5 ? atoi(argv[5]) : 0;
     if (!strcmp(name, "sizes")) sizes();
     else if (!strcmp(name, "batches")) batches();
+    else if (!strcmp(name, "slab_limits")) slab_limits();
+    else if (!strcmp(name, "mixed_refill")) mixed_refill();
+    else if (!strcmp(name, "recycled_pages")) recycled_pages();
+    else if (!strcmp(name, "borrow_all")) borrow_all();
     else if (!strcmp(name, "shards")) shards();
     else if (!strcmp(name, "whole_pages")) whole_pages();
     else if (!strcmp(name, "handover")) handover();

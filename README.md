@@ -4,7 +4,7 @@ KimiAlloc is a standalone Windows x64 development solution for the allocator use
 Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
 There is no dependency on a Kimigayo checkout.
 
-The proposed designs are in Japanese. Only the thread cache is implemented, as the candidate `ThreadCache`.
+The designs are in Japanese. The thread cache has two implementations, `ThreadCache` and `ThreadCacheA`.
 
 | Design | Threads | Idea |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ The proposed designs are in Japanese. Only the thread cache is implemented, as t
 | [Boundary bitmaps](docs/BOUNDARY_BITMAPS.md) | Multiple | Track live starts and ends to merge adjacent holes across sizes |
 | [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
 | [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
-| [Thread cache](docs/THREAD_CACHE.md) | Multiple | **Implemented.** Per-thread lists over 16 shards of central slabs |
+| [Thread cache](docs/THREAD_CACHE.md), [revision A](docs/THREAD_CACHE_A.md) | Multiple | **Implemented.** Per-thread lists over 16 shards. Revision A links new slots outside the lock and remembers the last donor shard. |
 | [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | On hold. Slabs in 16 shards, with a lock for each class and for the pages of a shard |
 
 The last four share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.

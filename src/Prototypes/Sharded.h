@@ -3,6 +3,9 @@
 #pragma once
 #include "Common.h"
 
+// A Try may read a list head without holding its lock. All writers of such a head must use atomic stores as well.
+#define STORE_HINT(p, v) __atomic_store_n(p, v, __ATOMIC_RELAXED)
+
 enum { Shards = 16, SpareRegions = 4, RegionPages = 255, MediumClasses = 8 };
 
 // How a shard is asked for blocks.
@@ -36,7 +39,7 @@ static u8 *carve_next, *carve_end;
 
 static void *medium_pop(u32 q, int k) { // holds the list's lock, and releases it
     void *p = medium[q][k].head;
-    if (p) medium[q][k].head = LINK(p);
+    if (p) STORE_HINT(&medium[q][k].head, LINK(p));
     unlock(&medium[q][k].lock);
     return p;
 }
@@ -44,7 +47,7 @@ static void *medium_pop(u32 q, int k) { // holds the list's lock, and releases i
 static void medium_push(u32 q, int k, void *p) {
     lock(&medium[q][k].lock);
     LINK(p) = medium[q][k].head;
-    medium[q][k].head = p;
+    STORE_HINT(&medium[q][k].head, p);
     unlock(&medium[q][k].lock);
 }
 
