@@ -5,10 +5,23 @@
   <ItemGroup Condition="'$(Allocator)' != 'Baseline'">
     <Compile Remove="BaselineTests.cs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(Allocator)' == 'Baseline'">
+    <Compile Remove="CandidateTests.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/KimiAlloc/KimiAlloc.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.0" />
     <PackageReference Include="xunit.v3" Version="4.0.1" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.0" PrivateAssets="all" />
   </ItemGroup>
+  <PropertyGroup>
+    <Native>../../src/KimiAlloc/Native</Native>
+    <Template>$(Native)/Candidates/$(Allocator).ll.in</Template>
+  </PropertyGroup>
+  <Target Name="BuildChecks" AfterTargets="Build" Condition="'$(Allocator)' != 'Baseline'"
+          Inputs="Checks.c;$(Template);$(Native)/Windows.ll;$(Native)/Api.ll;$(Native)/Build.ps1;$(MSBuildProjectFullPath)" Outputs="$(TargetDir)Checks.exe">
+    <MakeDir Directories="$(IntermediateOutputPath)native" />
+    <Exec Command="pwsh -NoProfile -File $(Native)/Build.ps1 -Template $(Template) -OutDir &quot;$(IntermediateOutputPath)native&quot; -Clang &quot;$(Clang)&quot; -Checks Checks.c" />
+    <Copy SourceFiles="$(IntermediateOutputPath)native/Checks.exe" DestinationFolder="$(TargetDir)" />
+  </Target>
 </Project>

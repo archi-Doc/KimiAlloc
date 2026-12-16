@@ -4,7 +4,7 @@ KimiAlloc is a standalone Windows x64 development solution for the allocator use
 Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
 There is no dependency on a Kimigayo checkout.
 
-The proposed designs are in Japanese; none is implemented yet.
+The proposed designs are in Japanese. Only the thread cache is implemented, as the candidate `ThreadCache`.
 
 | Design | Threads | Idea |
 | --- | --- | --- |
@@ -41,7 +41,8 @@ After changing the toolchain, rebuild with `dotnet build -t:Rebuild -c Release`.
 
 ## Interface
 
-Serialize calls across the entire process. The heap has shared mutable state and no locks.
+Serialize calls across the entire process: the baseline has shared mutable state and no locks.
+Only a multithreaded candidate may be called from several threads at once.
 Each live pointer must be returned exactly once to the DLL that allocated it. Memory is
 uninitialized. Invalid frees and access after release are undefined.
 
@@ -92,6 +93,10 @@ the header, one page run up to 1 MiB can be cached. A process exit releases the 
 [HeapTests](tests/KimiAlloc.Tests/HeapTests.cs) covers alignment, non-overlap,
 boundary sizes, input guards and mixed lifetimes. [BaselineTests](tests/KimiAlloc.Tests/BaselineTests.cs) separately pins
 the current class boundaries, LIFO reuse and large-run cache behavior.
+
+For a candidate, [CandidateTests](tests/KimiAlloc.Tests/CandidateTests.cs) replaces BaselineTests. It runs
+[Checks.c](tests/KimiAlloc.Tests/Checks.c), which links the same IR with a page layer that counts pages, fills them with
+garbage and fails on request, and calls it from up to 32 threads. Each check runs in a new process.
 
 ## Measurement
 
