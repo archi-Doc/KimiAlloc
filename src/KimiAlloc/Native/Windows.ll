@@ -23,3 +23,11 @@ failure:
 done:
   ret i64 -1
 }
+
+; KimiAlloc's addition to the layer: the thread identity of docs/MT_COMMON.md section 7, here the address of the thread's TEB (its own
+; field at gs:[0x30]). Distinct among live threads, constant while the thread runs, and possibly taken by a later thread after it ends. No OS call.
+define internal i64 @__kimi_thread_id() alwaysinline {
+entry:
+  %teb = load i64, ptr addrspace(256) inttoptr (i64 48 to ptr addrspace(256)), align 8
+  ret i64 %teb
+}

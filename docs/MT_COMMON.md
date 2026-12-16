@@ -103,7 +103,7 @@ A案の常駐ページとB案の `home` は設けない。案3では使用中の
 
 ```text
 record():
-    id = threadId()
+    id = __kimi_thread_id()
     r = bucket[hash(id)]                    // 256 個、acquire
     while r != null and r.key != id: r = r.next
     return r                                // なければ、遅い経路で作り、バケットの先頭に CAS で加える
@@ -114,7 +114,8 @@ record():
 
 ### プラットフォームへの要求
 
-`threadId()` は、ページ関数と同じ層に置く内部のインライン処理である。公開 API には加えない。**この追加には所有者の承認が要る。** 必要な性質は次のとおり。
+`__kimi_thread_id` `i64 ()` は、ページ関数と同じ層に置く内部のインライン処理である。公開 API には加えない。
+この追加は所有者が承認した（2026-12-16）。Windows 用は [Windows.ll](../src/KimiAlloc/Native/Windows.ll) にあり、使う案はまだ実装していない。必要な性質は次のとおり。
 
 1. 同時に存在する 2 つのスレッドの値は、必ず異なる。
 2. スレッドの実行中、値は変わらない。

@@ -74,7 +74,8 @@ under the [MIT license](LICENSE). The original SHA-256 is
 It is the baseline that candidate allocators are measured against, so do not edit it;
 [AGENTS.md](AGENTS.md#files) states where candidates go. Native/Build.ps1 binds
 the internal signatures and combines the template with Windows.ll (the two
-page functions from WindowsPlatform.ll.in) and Api.ll (the public ABI) in obj/.
+page functions from WindowsPlatform.ll.in, and the thread identity added here for
+multithreaded candidates) and Api.ll (the public ABI) in obj/.
 
 The baseline uses 14 power-of-two classes, a 16-byte header and 1 MiB regions.
 Small blocks stay in per-class free lists after release. Above 256 KiB including
