@@ -16,6 +16,7 @@ The proposed designs are in Japanese; none is implemented yet.
 | [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | On hold. Slabs in 16 shards, with a lock for each class and for the pages of a shard |
 
 The last four share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.
+Their C prototypes are in [src/Prototypes](src/Prototypes), to show how each algorithm works. No build uses them.
 
 ## Build and test
 
@@ -116,7 +117,7 @@ and CSV output are outside the timer. Timing includes DLL calls and the work lis
 | run300k | 100,000 immediate pairs of 300 KiB |
 | alternate300k600k | 5,000 immediate pairs alternating 300 and 600 KiB |
 
-The workloads for multithreaded allocators follow [section 8 of the common design](docs/MT_COMMON.md#8-ééçÏÇ∆ë™íË),
+The workloads for multithreaded allocators follow [section 8 of the common design](docs/MT_COMMON.md#8-Ë©¶‰Ωú„Å®Ê∏¨ÂÆö),
 where the list is fixed. `Worker.exe --list` prints every name.
 
 - **Parallel.** The suffix `@8` is the number of threads, each on its own performance core. Every thread does
