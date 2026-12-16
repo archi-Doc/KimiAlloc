@@ -39,6 +39,8 @@ In priority order. When two goals conflict, the higher one wins, and the design 
 
 Every allocator satisfies all of these; a candidate never trades one for speed.
 
+- **Its interface is allocation and release, nothing else:** the two functions below in the template, `kimi_alloc` and `kimi_free` in the public API. There is no initialization, shutdown, thread start or exit notice, flush, trim, statistics or option. The allocator sets itself up on first use, and tests and measurements add no entry point to it.
+- **Threads end without notice.** The design bounds what an exited thread leaves behind and states how it is reused. Anything it needs from the platform beyond the page functions, such as a thread identity, is stated in the design and approved by the owner before implementation.
 - It implements `__kimi_heap_allocate` `ptr (i64 bytes)` and `__kimi_heap_release` `i64 (ptr block)` with the baseline's meaning: 16-byte aligned, uninitialized storage; null on failure; zero bytes takes the smallest block; release returns -1 or the OS error.
 - Pages come only from `__kimi_pages` and `__kimi_release_pages`. The allocator makes no OS call and uses no C runtime. It assumes 4 KiB page alignment only, and returns a run with the base and length it was obtained with.
 - It is one LLVM IR template, as Kimigayo's runtime needs. Kimigayo also targets Linux x64 and bare-metal x64, so anything that depends on Windows is stated in the design.
@@ -55,7 +57,7 @@ Every allocator satisfies all of these; a candidate never trades one for speed.
 | `src/KimiAlloc/Heap.cs` | The .NET interface to the DLL. |
 | `src/Benchmark/` | `Worker.c` holds the native workloads; `Program.cs` runs each in a new process and records the results. |
 | `tests/KimiAlloc.Tests/` | `HeapTests` checks the contract for every allocator; `BaselineTests` pins the baseline's own policy. |
-| `docs/` | One design document per candidate, with its measured results and verdict. |
+| `docs/` | One design document per candidate, with its measured results and verdict. `MT_COMMON.md` holds what the multithreaded candidates share. |
 | `README.md` | Build, interface, workloads and commands. |
 | `artifacts/` | Measurements and other evidence (Git-ignored). |
 
