@@ -6,6 +6,7 @@
     <ProjectReference Include="../KimiAlloc/KimiAlloc.csproj" />
   </ItemGroup>
   <Target Name="BuildWorker" AfterTargets="Build" Inputs="Worker.c;../KimiAlloc/Native/KimiAlloc.h;$(TargetDir)KimiAlloc.Native.lib;$(MSBuildProjectFullPath)" Outputs="$(TargetDir)Worker.exe">
-    <Exec Command="&quot;$(Clang)&quot; --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Werror Worker.c &quot;$(TargetDir)KimiAlloc.Native.lib&quot; -lpsapi -o &quot;$(TargetDir)Worker.exe&quot;" />
+    <!-- Aligned functions: otherwise an edit elsewhere in Worker.c moves a loop, and one allocator seems to change its speed. -->
+    <Exec Command="&quot;$(Clang)&quot; --target=x86_64-pc-windows-msvc -O2 -falign-functions=64 -Wall -Wextra -Werror Worker.c &quot;$(TargetDir)KimiAlloc.Native.lib&quot; -lpsapi -o &quot;$(TargetDir)Worker.exe&quot;" />
   </Target>
 </Project>
