@@ -1,8 +1,8 @@
 // Prototype of docs/THREAD_CACHE_DG.md: ThreadCacheD.c with two changes. The IR candidate is ThreadCacheDG.
 //
-// Each thread's record has a 4 KiB page to itself, so that the processor's prefetches for one thread never take the lines that
-// another is writing. And a record holds, for each class, the room left in the active list instead of the blocks in it: a release
-// then compares with zero and needs no table.
+// Each thread's record has 4 KiB to itself, because two threads slow each other when their records are near, also without sharing a
+// cache line. And a record holds, for each class, the room left in the active list instead of the blocks in it: a release then
+// compares with zero and needs no table.
 #include "Sharded.h"
 
 enum { CentralBatches = 4 };
@@ -33,11 +33,12 @@ typedef struct Region {
 typedef struct Record {
     u64 key;
     struct Record *next;
+    u64 donor;         // distance to the last donor minus one, initially zero
+    u8 unused[40];     // other threads of the bucket read this line, so what every call writes is in others
     u32 room[Classes]; // blocks that active can still take: batch_size less its length, or 0 before the class is first used
     void *active[Classes];
     void *spare[Classes]; // empty or a full batch
-    u64 donor;            // distance to the last donor minus one, initially zero
-    u8 padding[3632];
+    u8 padding[3592];
 } Record;
 
 _Static_assert(sizeof(Record) == PageSize, "");
@@ -128,7 +129,7 @@ static int64_t give_page(Slab *s) {
 
 // ---- Central Slabs
 
-// A list of 1 to batch_size[c] blocks from one Slab of shard q, or null.
+// A batch that shard q keeps, or a list of 1 to batch_size[c] blocks from one of its Slabs, or null.
 static void *fetch_from(u32 q, int c, How how, u32 *room) {
     if (!enter(&central[q][c].lock, how)) return NULL;
     u32 batches = central[q][c].batches;

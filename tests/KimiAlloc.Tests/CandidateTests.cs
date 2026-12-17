@@ -32,6 +32,8 @@ public class CandidateTests
     [InlineData("flow", "64", "1000000")]
     [InlineData("flow", "1000", "300000")]
     [InlineData("flow", "200000", "100000")]
+    [InlineData("flow", "300000", "2000")]
+    [InlineData("medium_halves")]
     [InlineData("no_pages")]
     [InlineData("no_release")]
     [InlineData("stress", "2", "100000")]

@@ -416,6 +416,14 @@ static void medium_shards(void) {
     REQUIRE(held <= 16 * MiB);
 }
 
+// A page holds two blocks of the smallest medium class: 4,096 of them take 8 MiB, and would take 16 if the second half were lost.
+static void medium_halves(void) {
+    void *blocks[4096];
+    for (int i = 0; i < 4096; ++i) blocks[i] = take_marked(2000, (uint32_t)i);
+    REQUIRE(held <= 10 * MiB);
+    for (int i = 0; i < 4096; ++i) drop_marked(blocks[i]);
+}
+
 // Threads make their records at the same moment. One record exists before, so that they share one area instead of mapping one each.
 static volatile LONG arrived, released;
 static void first_call(void *argument) {
@@ -680,10 +688,10 @@ static void kept(int k) {
     }
 }
 
-// The number of blocks that comes with a kept batch. Actor 2 gets a batch, takes one block of it and releases n + 2: its first list is full
-// after one of them, its second after n more, so that it gives up exactly one full batch. With a wrong number it would give up none,
-// or one of another length. A page of 31 slots gives a short list where no batch is kept, so that class is left out.
-// With own, that batch is the spare one: actor 2 first releases two batches of its own and takes the last released one back.
+// The number of blocks that comes with a kept batch. Actor 2 gets a batch, takes one block of it and releases n + 2: its first list is
+// full after one of them, its second after n more, so that it gives up exactly one full batch. With a wrong number it would give up
+// none, or one of another length. A page with fewer slots than a batch gives a short list where no batch is kept, so such a class is
+// left out. With own, that batch is the spare one: actor 2 first releases two batches of its own and takes the last released one back.
 static void take_first(void *result) { *(void **)result = take(pile_size); }
 static void drop_one(void *block) { drop(block); }
 static void batch_count(int own) {
@@ -896,6 +904,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "inherited")) inherited();
     else if (!strcmp(name, "other_shards")) other_shards();
     else if (!strcmp(name, "medium_shards")) medium_shards();
+    else if (!strcmp(name, "medium_halves")) medium_halves();
     else if (!strcmp(name, "simultaneous_start")) simultaneous_start();
     else if (!strcmp(name, "flow")) flow((size_t)a, (size_t)b);
     else if (!strcmp(name, "no_pages")) no_pages();

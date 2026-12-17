@@ -10,9 +10,9 @@
 ;
 ; Owners of the state.
 ;   Record    the thread with its key. It keeps at most two batches of blocks for each class, is never freed, and passes to the next
-;             thread with the same identity. Its donor index rotates the search among the 15 other shards, never the owner's. Each
-;             record has a 4 KiB page to itself: with another thread's record in the page, the processor's prefetches for one thread
-;             take away the lines that the other is writing.
+;             thread with the same identity. Its donor index rotates the search among the 15 other shards, never the owner's. Two
+;             threads slow each other when their records are near, also without sharing a line, so each record has 4 KiB (the design
+;             has the measurements). Other threads of the bucket read key and next: room, written at every call, is in another line.
 ;   Slab      the holder of the lock of central[shard][class]. While one of its blocks is outside, tag, page and shard do not change,
 ;             so a thread that holds the block reads them without the lock. A Slab with no block outside, once removed from ready, and
 ;             a Slab whose every slot one thread holds, belong to that thread.
@@ -32,7 +32,7 @@
 ; atomic: the bucket of records (released by the exchange that adds a record), and the list heads and batch counts read as hints.
 %Slab = type { i8, i8, i16, [2 x i8], i8, i8, ptr, ptr, ptr } ; tag, page, used, -, shard, -, previous, next, free
 %Region = type { ptr, ptr, ptr, [4 x i8], i32 }               ; returned pages (linked at offset 8), previous, next, padding, used pages
-%Record = type { i64, ptr, [22 x i32], [22 x ptr], [22 x ptr], i64, [3632 x i8] } ; key, next, room, active, spare (a full batch or null), donor index
+%Record = type { i64, ptr, i64, [40 x i8], [22 x i32], [22 x ptr], [22 x ptr], [3592 x i8] } ; key, next, donor index, -, room, active, spare
 %Central = type { i32, i32, ptr, [4 x ptr], [16 x i8] }      ; lock, number of batches, ready, batches
 %Group = type { i32, i32, ptr, ptr, i32, [36 x i8] }         ; lock, Regions, usable, spare, Regions in spare
 %Medium = type { i32, ptr, [48 x i8] }                       ; lock, free blocks
@@ -76,7 +76,7 @@ small:
   %known_likely = call i1 @llvm.expect.i1(i1 %known, i1 true)
   br i1 %known_likely, label %look, label %refill
 look:
-  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5, i64 %class
   %block = load ptr, ptr %active_at, align 8
   %found = icmp ne ptr %block, null
   %found_likely = call i1 @llvm.expect.i1(i1 %found, i1 true)
@@ -84,7 +84,7 @@ look:
 pop:
   %rest = load ptr, ptr %block, align 16
   store ptr %rest, ptr %active_at, align 8
-  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
   %room = load i32, ptr %room_at, align 4
   %more = add nuw nsw i32 %room, 1
   store i32 %more, ptr %room_at, align 4
@@ -119,13 +119,13 @@ small:
   %known_likely = call i1 @llvm.expect.i1(i1 %known, i1 true)
   br i1 %known_likely, label %look, label %spill
 look:
-  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
   %room = load i32, ptr %room_at, align 4
   %has_room = icmp ne i32 %room, 0
   %room_likely = call i1 @llvm.expect.i1(i1 %has_room, i1 true)
   br i1 %room_likely, label %push, label %spill
 push:
-  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5, i64 %class
   %first = load ptr, ptr %active_at, align 8
   store ptr %first, ptr %block, align 16
   store ptr %block, ptr %active_at, align 8
@@ -200,7 +200,7 @@ entry:
   %none = icmp eq ptr %record, null
   br i1 %none, label %done, label %fill
 fill:
-  call void @llvm.memset.inline.p0.i64(ptr align 64 %record, i8 0, i64 464, i1 false)
+  call void @llvm.memset.inline.p0.i64(ptr align 64 %record, i8 0, i64 512, i1 false)
   store i64 %id, ptr %record, align 64
   %next_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 1
   %bucket = call ptr @__kimi_heap_bucket(i64 %id)
@@ -228,9 +228,9 @@ create:
   br i1 %no_record, label %failed, label %look
 look:
   %record = phi ptr [ %known, %entry ], [ %created, %create ]
-  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
-  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
-  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5, i64 %class
+  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 6, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
   %spare = load ptr, ptr %spare_at, align 8
   %no_spare = icmp eq ptr %spare, null
   br i1 %no_spare, label %fetch, label %swap
@@ -267,9 +267,9 @@ create:
   br i1 %no_record, label %return, label %swap
 swap:
   %record = phi ptr [ %known, %entry ], [ %created, %create ]
-  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
-  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
-  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5, i64 %class
+  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 6, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
   %spare = load ptr, ptr %spare_at, align 8
   %active = load ptr, ptr %active_at, align 8
   store ptr %active, ptr %spare_at, align 8
@@ -324,7 +324,7 @@ done:
 define internal ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %room_at) noinline nounwind {
 entry:
   %own = call i64 @__kimi_heap_shard()
-  %donor_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5
+  %donor_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2
   br label %phase
 phase:
   %how = phi i32 [ 0, %entry ], [ 2, %exhausted ]
