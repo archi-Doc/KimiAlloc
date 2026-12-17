@@ -5,7 +5,7 @@ Kimigayo programs. The .NET tests and the native benchmark worker load the same 
 There is no dependency on a Kimigayo checkout.
 
 The designs are in Japanese. The thread cache has four implementations, `ThreadCache`, `ThreadCacheA`, `ThreadCacheD` and `ThreadCacheDG`.
-**`ThreadCacheD` is adopted** (2026-12-17). Kimigayo does not use it yet, so `Baseline` stays the default and the reference here.
+**`ThreadCacheDG` is adopted** (2026-12-17). Kimigayo does not use it yet, so `Baseline` stays the default and the reference here.
 
 | Design | Threads | Idea |
 | --- | --- | --- |
