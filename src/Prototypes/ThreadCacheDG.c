@@ -33,7 +33,7 @@ typedef struct Region {
 typedef struct Record {
     u64 key;
     struct Record *next;
-    u32 room[Classes]; // blocks that active can still take: batch_size less its length
+    u32 room[Classes]; // blocks that active can still take: batch_size less its length, or 0 before the class is first used
     void *active[Classes];
     void *spare[Classes]; // empty or a full batch
     u64 donor;            // distance to the last donor minus one, initially zero
@@ -300,7 +300,7 @@ static NOINLINE Record *new_record(void) {
     r->donor = 0;
     for (int c = 0; c < Classes; c++) { // pages are not zero on every platform
         r->active[c] = r->spare[c] = NULL;
-        r->room[c] = batch_size[c];
+        r->room[c] = 0; // the first release of the class goes to spill, which sets it
     }
     Record *volatile *bucket = &buckets[hash_id(id, 8)];
     Record *head = LOAD_HINT(bucket);

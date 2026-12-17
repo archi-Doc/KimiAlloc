@@ -21,12 +21,12 @@
 ;   Region    the holder of the lock of group[shard]. 1 MiB: this page, then 255 Slabs. A page returns to the group it came from.
 ;   medium    the holder of the lock of medium[shard][class]; the area they are carved from, that of the carve lock.
 ;   large     the word @__kimi_heap_spare_run, which is also its own lock (BUSY = 1).
-; Invariants. In a record, room[class] is a batch less the blocks in active, and spare is null or a full batch. used is the number of
-; slots given out by the Slab and not yet returned to it, those in kept batches included. ready holds exactly the Slabs with 0 < used <
-; capacity. In a Slab or Region, used plus the returned list's length is the number ever carved. A batch counts as used before the central
-; lock is released, so its new slots can be linked after unlocking without the page being reclaimed. A Region is in usable when it has a
-; free page and a used one, in spare when no page is used. A Slab gets a page only when its shard keeps no batch of the class and every
-; Slab of that shard and class is full, and a group a Region only when all of its Regions are full.
+; Invariants. In a record, room[class] is a batch less the blocks in active, or 0 before the class is first used; spare is null or a full
+; batch. used is the number of slots given out by the Slab and not yet returned to it, those in kept batches included. ready holds exactly
+; the Slabs with 0 < used < capacity. In a Slab or Region, used plus the returned list's length is the number ever carved. A batch counts
+; as used before the central lock is released, so its new slots can be linked after unlocking without the page being reclaimed. A Region
+; is in usable when it has a free page and a used one, in spare when no page is used. A Slab gets a page only when its shard keeps no
+; batch of the class and every Slab of that shard and class is full, and a group a Region only when all of its Regions are full.
 ; Lock order: central, then group; carve, then medium. No thread holds two locks of one kind. A lock is taken by an acquiring exchange and
 ; released by a releasing store, so everything its holder wrote is seen by the next one. Every other word read without its lock is
 ; atomic: the bucket of records (released by the exchange that adds a record), and the list heads and batch counts read as hints.
@@ -202,10 +202,6 @@ entry:
 fill:
   call void @llvm.memset.inline.p0.i64(ptr align 64 %record, i8 0, i64 464, i1 false)
   store i64 %id, ptr %record, align 64
-  %rooms_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2
-  %batches = load <22 x i8>, ptr @__kimi_heap_batch, align 16
-  %rooms = zext <22 x i8> %batches to <22 x i32>
-  store <22 x i32> %rooms, ptr %rooms_at, align 16
   %next_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 1
   %bucket = call ptr @__kimi_heap_bucket(i64 %id)
   %first = load atomic ptr, ptr %bucket monotonic, align 8

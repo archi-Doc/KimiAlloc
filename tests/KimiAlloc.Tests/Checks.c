@@ -683,9 +683,10 @@ static void kept(int k) {
 // The number of blocks that comes with a kept batch. Actor 2 gets a batch, takes one block of it and releases n + 2: its first list is full
 // after one of them, its second after n more, so that it gives up exactly one full batch. With a wrong number it would give up none,
 // or one of another length. A page of 31 slots gives a short list where no batch is kept, so that class is left out.
+// With own, that batch is the spare one: actor 2 first releases two batches of its own and takes the last released one back.
 static void take_first(void *result) { *(void **)result = take(pile_size); }
 static void drop_one(void *block) { drop(block); }
-static void batch_count(void) {
+static void batch_count(int own) {
     free_regions();
     for (int c = 0; c < 22; ++c) {
         int n = batch_of(widths[c]);
@@ -693,15 +694,20 @@ static void batch_count(void) {
         pile_size = widths[c];
         on(0, take_all, (void *)0);
         on(1, drop_part, &(part){3 * n, 1});                 // two batches stay with actor 1
-        void *one;
-        on(2, take_first, &one);
-        for (int i = 3 * n; i < 4 * n + 2; ++i) {
-            on(2, drop_one, pile[0].blocks[i]);
-            pile[0].blocks[i] = NULL;
+        void *taken[33];
+        int next = 3 * n, count = own ? n + 1 : 1;
+        for (int i = 0; i < (own ? 2 * n : 0); ++i, ++next) {
+            on(2, drop_one, pile[0].blocks[next]);
+            pile[0].blocks[next] = NULL;
+        }
+        for (int i = 0; i < count; ++i) on(2, take_first, &taken[i]);
+        for (int i = 0; i < n + 2; ++i, ++next) {
+            on(2, drop_one, pile[0].blocks[next]);
+            pile[0].blocks[next] = NULL;
         }
         on(1, take_all, (void *)1);
-        REQUIRE(pile[1].count == 3 * n);
-        on(2, drop_one, one);
+        REQUIRE(pile[1].count == (own ? 4 : 3) * n);         // actor 1's own two, those before in the shard, and the one given up
+        for (int i = 0; i < count; ++i) on(2, drop_one, taken[i]);
         on(1, drop_pile, (void *)1);
         on(0, drop_pile, (void *)0);
     }
@@ -897,7 +903,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "wait_for_pages")) wait_for_pages();
     else if (!strcmp(name, "kept")) kept(a);
     else if (!strcmp(name, "kept_pages")) kept_pages();
-    else if (!strcmp(name, "batch_count")) batch_count();
+    else if (!strcmp(name, "batch_count")) batch_count(a);
     else if (!strcmp(name, "conserved")) conserved(a);
     else if (!strcmp(name, "wait_for_batch")) wait_for_batch();
     else if (!strcmp(name, "wait_for_medium")) wait_for_medium();
