@@ -1,0 +1,1101 @@
+; ThreadCacheDG (docs/THREAD_CACHE_DG.md): heap blocks over the platform layer's pages, for any number of threads. Both routines
+; may be called by several threads at once. No OS call and no C runtime: pages come from __kimi_pages, the thread from __kimi_thread_id.
+; For x64 only, because of the pause instruction.
+;
+; Blocks. A block is payload only. The first byte of its 4 KiB page tells its kind, and no write changes it while the block is live:
+;   1 to 22   class + 1 of a Slab: one page, a 32-byte header and slots of the class's width (16 to 1,008 bytes)
+;   32 to 39  class + 32 of a medium block of 2 KiB to 256 KiB with a 16-byte header; byte 1 is its shard
+;   0         a large run, whose first word is its length in bytes, with a 16-byte header
+; A free block is linked through its first word. A page's contents are undefined when the layer returns it.
+;
+; Owners of the state.
+;   Record    the thread with its key. It keeps at most two batches of blocks for each class, is never freed, and passes to the next
+;             thread with the same identity. Its donor index rotates the search among the 15 other shards, never the owner's. Each
+;             record has a 4 KiB page to itself: with another thread's record in the page, the processor's prefetches for one thread
+;             take away the lines that the other is writing.
+;   Slab      the holder of the lock of central[shard][class]. While one of its blocks is outside, tag, page and shard do not change,
+;             so a thread that holds the block reads them without the lock. A Slab with no block outside, once removed from ready, and
+;             a Slab whose every slot one thread holds, belong to that thread.
+;   batches   the holder of the lock of central[shard][class]: up to four full batches that threads gave up, each a list that ends in null,
+;             kept as they are where the first block belongs. Their blocks may come from any Slab and shard of the class.
+;   Region    the holder of the lock of group[shard]. 1 MiB: this page, then 255 Slabs. A page returns to the group it came from.
+;   medium    the holder of the lock of medium[shard][class]; the area they are carved from, that of the carve lock.
+;   large     the word @__kimi_heap_spare_run, which is also its own lock (BUSY = 1).
+; Invariants. In a record, room[class] is a batch less the blocks in active, and spare is null or a full batch. used is the number of
+; slots given out by the Slab and not yet returned to it, those in kept batches included. ready holds exactly the Slabs with 0 < used <
+; capacity. In a Slab or Region, used plus the returned list's length is the number ever carved. A batch counts as used before the central
+; lock is released, so its new slots can be linked after unlocking without the page being reclaimed. A Region is in usable when it has a
+; free page and a used one, in spare when no page is used. A Slab gets a page only when its shard keeps no batch of the class and every
+; Slab of that shard and class is full, and a group a Region only when all of its Regions are full.
+; Lock order: central, then group; carve, then medium. No thread holds two locks of one kind. A lock is taken by an acquiring exchange and
+; released by a releasing store, so everything its holder wrote is seen by the next one. Every other word read without its lock is
+; atomic: the bucket of records (released by the exchange that adds a record), and the list heads and batch counts read as hints.
+%Slab = type { i8, i8, i16, [2 x i8], i8, i8, ptr, ptr, ptr } ; tag, page, used, -, shard, -, previous, next, free
+%Region = type { ptr, ptr, ptr, [4 x i8], i32 }               ; returned pages (linked at offset 8), previous, next, padding, used pages
+%Record = type { i64, ptr, [22 x i32], [22 x ptr], [22 x ptr], i64, [3632 x i8] } ; key, next, room, active, spare (a full batch or null), donor index
+%Central = type { i32, i32, ptr, [4 x ptr], [16 x i8] }      ; lock, number of batches, ready, batches
+%Group = type { i32, i32, ptr, ptr, i32, [36 x i8] }         ; lock, Regions, usable, spare, Regions in spare
+%Medium = type { i32, ptr, [48 x i8] }                       ; lock, free blocks
+%Run = type { ptr, ptr, i16 }                                ; first and last block, count
+
+; From the table of widths in Build.ps1. The class of a size is at (size + 15) / 16; a batch is at most 4 KiB and 32 blocks.
+@__kimi_heap_class = internal unnamed_addr constant {{class_of}}, align 16
+@__kimi_heap_width = internal unnamed_addr constant {{width}}, align 16
+@__kimi_heap_capacity = internal unnamed_addr constant {{capacity}}, align 16
+@__kimi_heap_batch = internal unnamed_addr constant {{batch}}, align 16
+
+@__kimi_heap_central = internal global [16 x [22 x %Central]] zeroinitializer, align 64
+@__kimi_heap_group = internal global [16 x %Group] zeroinitializer, align 64
+@__kimi_heap_medium = internal global [16 x [8 x %Medium]] zeroinitializer, align 64
+@__kimi_heap_records = internal global [256 x ptr] zeroinitializer, align 64
+@__kimi_heap_record_lock = internal global i32 0, align 64
+@__kimi_heap_record_area = internal global [2 x ptr] zeroinitializer, align 8
+@__kimi_heap_carve_lock = internal global i32 0, align 64
+@__kimi_heap_carve_area = internal global [2 x ptr] zeroinitializer, align 8
+@__kimi_heap_spare_run = internal global ptr null, align 64
+
+declare i64 @llvm.umin.i64(i64, i64)
+declare i1 @llvm.expect.i1(i1, i1)
+declare i64 @llvm.ctlz.i64(i64, i1 immarg)
+declare ptr @llvm.ptrmask.p0.i64(ptr, i64)
+declare void @llvm.memset.inline.p0.i64(ptr, i8, i64 immarg, i1 immarg)
+declare void @llvm.x86.sse2.pause()
+
+; A payload of at least the byte count, which is at most isize's maximum (the callers' check); null when the layer has no pages.
+{{__kimi_heap_allocate}}
+entry:
+{{allocation_calls}}  %is_small = icmp ule i64 %bytes, 1008
+  %small_likely = call i1 @llvm.expect.i1(i1 %is_small, i1 true)
+  br i1 %small_likely, label %small, label %other
+small:
+  %rounded = add nuw nsw i64 %bytes, 15
+  %index = lshr i64 %rounded, 4
+  %class = call i64 @__kimi_heap_lookup(ptr @__kimi_heap_class, i64 %index)
+  %record = call ptr @__kimi_heap_record()
+  %known = icmp ne ptr %record, null
+  %known_likely = call i1 @llvm.expect.i1(i1 %known, i1 true)
+  br i1 %known_likely, label %look, label %refill
+look:
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %block = load ptr, ptr %active_at, align 8
+  %found = icmp ne ptr %block, null
+  %found_likely = call i1 @llvm.expect.i1(i1 %found, i1 true)
+  br i1 %found_likely, label %pop, label %refill
+pop:
+  %rest = load ptr, ptr %block, align 16
+  store ptr %rest, ptr %active_at, align 8
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %room = load i32, ptr %room_at, align 4
+  %more = add nuw nsw i32 %room, 1
+  store i32 %more, ptr %room_at, align 4
+  ret ptr %block
+refill:
+  %fetched = call ptr @__kimi_heap_refill(ptr %record, i64 %class)
+  ret ptr %fetched
+other:
+  %is_medium = icmp ule i64 %bytes, 262128
+  br i1 %is_medium, label %medium, label %large
+medium:
+  %medium_block = call ptr @__kimi_heap_medium_allocate(i64 %bytes)
+  ret ptr %medium_block
+large:
+  %large_block = call ptr @__kimi_heap_large_allocate(i64 %bytes)
+  ret ptr %large_block
+}
+
+; A payload the allocation returned: -1, else the OS error of the pages this release gave to the layer.
+{{__kimi_heap_release}}
+entry:
+  %page = call ptr @llvm.ptrmask.p0.i64(ptr %block, i64 -4096)
+  %tag8 = load i8, ptr %page, align 4096
+  %tag = zext i8 %tag8 to i64
+  %class = add nsw i64 %tag, -1
+  %is_small = icmp ult i64 %class, 22
+  %small_likely = call i1 @llvm.expect.i1(i1 %is_small, i1 true)
+  br i1 %small_likely, label %small, label %other
+small:
+  %record = call ptr @__kimi_heap_record()
+  %known = icmp ne ptr %record, null
+  %known_likely = call i1 @llvm.expect.i1(i1 %known, i1 true)
+  br i1 %known_likely, label %look, label %spill
+look:
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %room = load i32, ptr %room_at, align 4
+  %has_room = icmp ne i32 %room, 0
+  %room_likely = call i1 @llvm.expect.i1(i1 %has_room, i1 true)
+  br i1 %room_likely, label %push, label %spill
+push:
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %first = load ptr, ptr %active_at, align 8
+  store ptr %first, ptr %block, align 16
+  store ptr %block, ptr %active_at, align 8
+  %less = add nsw i32 %room, -1
+  store i32 %less, ptr %room_at, align 4
+  ret i64 -1
+spill:
+  %spilled = call i64 @__kimi_heap_spill(ptr %record, i64 %class, ptr %block)
+  ret i64 %spilled
+other:
+  %other_released = call i64 @__kimi_heap_other_release(ptr %block, ptr %page, i64 %class)
+  ret i64 %other_released
+}
+
+; ---- Threads
+
+; Spreads the identity's changing bits: the top 4 bits are the thread's shard, the top 8 its bucket of records.
+define internal i32 @__kimi_heap_hash(i64 %id) alwaysinline nounwind {
+  %high = lshr i64 %id, 13
+  %low = trunc i64 %high to i32
+  %hash = mul i32 %low, -1640531527
+  ret i32 %hash
+}
+
+define internal i64 @__kimi_heap_shard() alwaysinline nounwind {
+  %id = call i64 @__kimi_thread_id()
+  %hash = call i32 @__kimi_heap_hash(i64 %id)
+  %top = lshr i32 %hash, 28
+  %shard = zext i32 %top to i64
+  ret i64 %shard
+}
+
+define internal ptr @__kimi_heap_bucket(i64 %id) alwaysinline nounwind {
+  %hash = call i32 @__kimi_heap_hash(i64 %id)
+  %top = lshr i32 %hash, 24
+  %index = zext i32 %top to i64
+  %bucket = getelementptr inbounds ptr, ptr @__kimi_heap_records, i64 %index
+  ret ptr %bucket
+}
+
+; The caller's record, or null. key and next do not change once a record is in its bucket.
+define internal ptr @__kimi_heap_record() alwaysinline nounwind {
+entry:
+  %id = call i64 @__kimi_thread_id()
+  %bucket = call ptr @__kimi_heap_bucket(i64 %id)
+  %first = load atomic ptr, ptr %bucket acquire, align 8
+  br label %test
+test:
+  %record = phi ptr [ %first, %entry ], [ %next, %skip ]
+  %end = icmp eq ptr %record, null
+  br i1 %end, label %done, label %compare
+compare:
+  %key = load i64, ptr %record, align 64
+  %same = icmp eq i64 %key, %id
+  %same_likely = call i1 @llvm.expect.i1(i1 %same, i1 true)
+  br i1 %same_likely, label %done, label %skip
+skip:
+  %next_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 1
+  %next = load ptr, ptr %next_at, align 8
+  br label %test
+done:
+  ret ptr %record
+}
+
+; Adds the caller's record, empty; null without pages. No other thread can add one with this key.
+define internal ptr @__kimi_heap_new_record() noinline nounwind {
+entry:
+  %id = call i64 @__kimi_thread_id()
+  call void @__kimi_heap_lock(ptr @__kimi_heap_record_lock)
+  %record = call ptr @__kimi_heap_carve(ptr @__kimi_heap_record_area, i64 4096, i64 65536)
+  call void @__kimi_heap_unlock(ptr @__kimi_heap_record_lock)
+  %none = icmp eq ptr %record, null
+  br i1 %none, label %done, label %fill
+fill:
+  call void @llvm.memset.inline.p0.i64(ptr align 64 %record, i8 0, i64 464, i1 false)
+  store i64 %id, ptr %record, align 64
+  %rooms_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2
+  %batches = load <22 x i8>, ptr @__kimi_heap_batch, align 16
+  %rooms = zext <22 x i8> %batches to <22 x i32>
+  store <22 x i32> %rooms, ptr %rooms_at, align 16
+  %next_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 1
+  %bucket = call ptr @__kimi_heap_bucket(i64 %id)
+  %first = load atomic ptr, ptr %bucket monotonic, align 8
+  br label %publish
+publish:
+  %expected = phi ptr [ %first, %fill ], [ %seen, %publish ]
+  store ptr %expected, ptr %next_at, align 8
+  %result = cmpxchg ptr %bucket, ptr %expected, ptr %record release monotonic, align 8
+  %seen = extractvalue { ptr, i1 } %result, 0
+  %published = extractvalue { ptr, i1 } %result, 1
+  br i1 %published, label %done, label %publish
+done:
+  ret ptr %record
+}
+
+; The thread has no block of the class in use: takes the spare batch, else one from the central lists. Null without pages.
+define internal ptr @__kimi_heap_refill(ptr %known, i64 %class) noinline nounwind {
+entry:
+  %is_known = icmp ne ptr %known, null
+  br i1 %is_known, label %look, label %create
+create:
+  %created = call ptr @__kimi_heap_new_record()
+  %no_record = icmp eq ptr %created, null
+  br i1 %no_record, label %failed, label %look
+look:
+  %record = phi ptr [ %known, %entry ], [ %created, %create ]
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %spare = load ptr, ptr %spare_at, align 8
+  %no_spare = icmp eq ptr %spare, null
+  br i1 %no_spare, label %fetch, label %swap
+swap:
+  store ptr null, ptr %spare_at, align 8
+  store i32 0, ptr %room_at, align 4
+  br label %pop
+fetch:
+  %fetched = call ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %room_at)
+  %none = icmp eq ptr %fetched, null
+  br i1 %none, label %failed, label %pop
+pop:
+  %block = phi ptr [ %spare, %swap ], [ %fetched, %fetch ]
+  %rest = load ptr, ptr %block, align 16
+  store ptr %rest, ptr %active_at, align 8
+  %room = load i32, ptr %room_at, align 4
+  %more = add nuw nsw i32 %room, 1
+  store i32 %more, ptr %room_at, align 4
+  ret ptr %block
+failed:
+  ret ptr null
+}
+
+; The thread's active list is full, or it has no record: the full list becomes the spare. The old spare stays
+; whole with the shard of its first block if that has room, and otherwise goes back to its Slabs.
+define internal i64 @__kimi_heap_spill(ptr %known, i64 %class, ptr %block) noinline nounwind {
+entry:
+  store ptr null, ptr %block, align 16
+  %is_known = icmp ne ptr %known, null
+  br i1 %is_known, label %swap, label %create
+create:
+  %created = call ptr @__kimi_heap_new_record()
+  %no_record = icmp eq ptr %created, null
+  br i1 %no_record, label %return, label %swap
+swap:
+  %record = phi ptr [ %known, %entry ], [ %created, %create ]
+  %active_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 3, i64 %class
+  %spare_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 4, i64 %class
+  %room_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 2, i64 %class
+  %spare = load ptr, ptr %spare_at, align 8
+  %active = load ptr, ptr %active_at, align 8
+  store ptr %active, ptr %spare_at, align 8
+  store ptr %block, ptr %active_at, align 8
+  %batch = call i64 @__kimi_heap_lookup(ptr @__kimi_heap_batch, i64 %class)
+  %batch32 = trunc i64 %batch to i32
+  %room = add nsw i32 %batch32, -1
+  store i32 %room, ptr %room_at, align 4
+  %no_spare = icmp eq ptr %spare, null
+  br i1 %no_spare, label %done, label %offer
+offer:
+  %page = call ptr @llvm.ptrmask.p0.i64(ptr %spare, i64 -4096)
+  %shard = call i64 @__kimi_heap_shard_of(ptr %page)
+  %central = getelementptr inbounds [16 x [22 x %Central]], ptr @__kimi_heap_central, i64 0, i64 %shard, i64 %class
+  %batches_at = getelementptr inbounds %Central, ptr %central, i64 0, i32 1
+  %hint = load atomic i32, ptr %batches_at monotonic, align 4
+  %seems_full = icmp eq i32 %hint, 4
+  br i1 %seems_full, label %return, label %keep
+keep:
+  call void @__kimi_heap_lock(ptr %central)
+  %batches = load i32, ptr %batches_at, align 4
+  %is_full = icmp eq i32 %batches, 4
+  br i1 %is_full, label %refuse, label %store
+refuse:
+  call void @__kimi_heap_unlock(ptr %central)
+  br label %return
+store:
+  %slot = getelementptr inbounds %Central, ptr %central, i64 0, i32 3, i32 %batches
+  store ptr %spare, ptr %slot, align 8
+  %more = add nuw nsw i32 %batches, 1
+  store atomic i32 %more, ptr %batches_at monotonic, align 4
+  call void @__kimi_heap_unlock(ptr %central)
+  br label %done
+return:
+  %list = phi ptr [ %block, %create ], [ %spare, %offer ], [ %spare, %refuse ]
+  %error = call i64 @__kimi_heap_give_back(i64 %class, ptr %list)
+  ret i64 %error
+done:
+  ret i64 -1
+}
+
+; ---- Central Slabs
+
+; How a list is asked for blocks. Even: the caller's own shard. Odd: the other shards.
+;   0 Own   waits for locks; the OS only for the group's first Region
+;   1 Try   does not wait and does not ask the OS
+;   2 Grow  waits and asks the OS
+;   3 Wait  after the OS failed: waits, does not ask the OS
+
+; A kept batch, or 1 to a batch of linked blocks of one Slab, and their number; or null. In the order above, so that free space anywhere
+; comes before the OS.
+define internal ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %room_at) nounwind {
+entry:
+  %own = call i64 @__kimi_heap_shard()
+  %donor_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5
+  br label %phase
+phase:
+  %how = phi i32 [ 0, %entry ], [ 2, %exhausted ]
+  %local = call ptr @__kimi_heap_fetch_from(i64 %own, i64 %class, i32 %how, ptr %room_at)
+  %miss = icmp eq ptr %local, null
+  br i1 %miss, label %borrow, label %done
+borrow:
+  ; Rotate the 15 other shards, starting with the last successful donor. Zero means the next shard.
+  %first = load i64, ptr %donor_at, align 8
+  %neighbor = add nuw nsw i64 %own, 1
+  %mode = add nuw nsw i32 %how, 1
+  %is_try = icmp eq i32 %mode, 1
+  br label %visit
+visit:
+  %index = phi i64 [ %first, %borrow ], [ %next_index, %next ]
+  %sum = add nuw nsw i64 %neighbor, %index
+  %shard = and i64 %sum, 15
+  br i1 %is_try, label %hint, label %ask
+hint:
+  ; A Try skips a shard that looks empty. A Wait must look under the locks: a Region that moves from spare to usable between these
+  ; loads makes a group with free pages look empty.
+  %batches_at = getelementptr inbounds [16 x [22 x %Central]], ptr @__kimi_heap_central, i64 0, i64 %shard, i64 %class, i32 1
+  %ready_at = getelementptr inbounds [16 x [22 x %Central]], ptr @__kimi_heap_central, i64 0, i64 %shard, i64 %class, i32 2
+  %usable_at = getelementptr inbounds [16 x %Group], ptr @__kimi_heap_group, i64 0, i64 %shard, i32 2
+  %spare_at = getelementptr inbounds [16 x %Group], ptr @__kimi_heap_group, i64 0, i64 %shard, i32 3
+  %batches = load atomic i32, ptr %batches_at monotonic, align 4
+  %ready = load atomic ptr, ptr %ready_at monotonic, align 8
+  %usable = load atomic ptr, ptr %usable_at monotonic, align 8
+  %spare = load atomic ptr, ptr %spare_at monotonic, align 8
+  %no_batch = icmp eq i32 %batches, 0
+  %no_ready = icmp eq ptr %ready, null
+  %no_usable = icmp eq ptr %usable, null
+  %no_spare = icmp eq ptr %spare, null
+  %no_region = and i1 %no_usable, %no_spare
+  %no_list = and i1 %no_batch, %no_ready
+  %empty = and i1 %no_list, %no_region
+  br i1 %empty, label %next, label %ask
+ask:
+  %list = call ptr @__kimi_heap_fetch_from(i64 %shard, i64 %class, i32 %mode, ptr %room_at)
+  %got = icmp ne ptr %list, null
+  br i1 %got, label %remember, label %next
+next:
+  %inc = add nuw nsw i64 %index, 1
+  %wrap = icmp eq i64 %inc, 15
+  %next_index = select i1 %wrap, i64 0, i64 %inc
+  ; Stop only after a full cycle, including when the first index is nonzero.
+  %over = icmp eq i64 %next_index, %first
+  br i1 %over, label %exhausted, label %visit
+exhausted:
+  br i1 %is_try, label %phase, label %done
+remember:
+  store i64 %index, ptr %donor_at, align 8
+  ret ptr %list
+done:
+  ret ptr %local
+}
+
+define internal ptr @__kimi_heap_fetch_from(i64 %shard, i64 %class, i32 %how, ptr %room_at) nounwind {
+entry:
+  %central = getelementptr inbounds [16 x [22 x %Central]], ptr @__kimi_heap_central, i64 0, i64 %shard, i64 %class
+  %entered = call i1 @__kimi_heap_enter(ptr %central, i32 %how)
+  br i1 %entered, label %kept, label %failed
+kept:
+  %batches_at = getelementptr inbounds %Central, ptr %central, i64 0, i32 1
+  %batches = load i32, ptr %batches_at, align 4
+  %no_batch = icmp eq i32 %batches, 0
+  br i1 %no_batch, label %look, label %whole
+whole:
+  %last = sub nuw nsw i32 %batches, 1
+  %last_at = getelementptr inbounds %Central, ptr %central, i64 0, i32 3, i32 %last
+  %kept_batch = load ptr, ptr %last_at, align 8
+  store atomic i32 %last, ptr %batches_at monotonic, align 4
+  call void @__kimi_heap_unlock(ptr %central)
+  store i32 0, ptr %room_at, align 4
+  ret ptr %kept_batch
+look:
+  %ready_at = getelementptr inbounds %Central, ptr %central, i64 0, i32 2
+  %first = load ptr, ptr %ready_at, align 8
+  %none = icmp eq ptr %first, null
+  br i1 %none, label %page, label %take
+page:
+  %fresh = call ptr @__kimi_heap_take_page(i64 %shard, i32 %how)
+  %no_page = icmp eq ptr %fresh, null
+  br i1 %no_page, label %unavailable, label %format
+format:
+  ; The page already has its number.
+  %class8 = trunc i64 %class to i8
+  %tag = add i8 %class8, 1
+  store i8 %tag, ptr %fresh, align 4096
+  %fresh_used_at = getelementptr inbounds %Slab, ptr %fresh, i64 0, i32 2
+  store i16 0, ptr %fresh_used_at, align 2
+  %shard8 = trunc i64 %shard to i8
+  %fresh_shard_at = getelementptr inbounds %Slab, ptr %fresh, i64 0, i32 4
+  store i8 %shard8, ptr %fresh_shard_at, align 2
+  %fresh_free_at = getelementptr inbounds %Slab, ptr %fresh, i64 0, i32 8
+  store ptr null, ptr %fresh_free_at, align 8
+  call void @__kimi_heap_push(ptr %ready_at, ptr %fresh)
+  br label %take
+take:
+  %slab = phi ptr [ %first, %look ], [ %fresh, %format ]
+  %used_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 2
+  %used = load i16, ptr %used_at, align 2
+  %start = zext i16 %used to i64
+  %batch = call i64 @__kimi_heap_lookup(ptr @__kimi_heap_batch, i64 %class)
+  %limit = add nuw nsw i64 %start, %batch
+  %slots = call i64 @__kimi_heap_lookup(ptr @__kimi_heap_capacity, i64 %class)
+  %end = call i64 @llvm.umin.i64(i64 %limit, i64 %slots)
+  %free_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 8
+  %head = load ptr, ptr %free_at, align 8
+  br label %returned
+returned:
+  %i = phi i64 [ %start, %take ], [ %next, %reuse ]
+  %free = phi ptr [ %head, %take ], [ %rest, %reuse ]
+  %list = phi ptr [ null, %take ], [ %free, %reuse ]
+  %empty = icmp eq ptr %free, null
+  %complete = icmp eq i64 %i, %end
+  %stop = or i1 %empty, %complete
+  br i1 %stop, label %reserve, label %reuse
+reuse:
+  %rest = load ptr, ptr %free, align 16
+  store ptr %list, ptr %free, align 16
+  %next = add nuw nsw i64 %i, 1
+  br label %returned
+reserve:
+  store ptr %free, ptr %free_at, align 8
+  %now = trunc i64 %end to i16
+  store i16 %now, ptr %used_at, align 2
+  %full = icmp eq i64 %end, %slots
+  br i1 %full, label %remove, label %leave
+remove:
+  call void @__kimi_heap_remove(ptr %ready_at, ptr %slab)
+  br label %leave
+leave:
+  call void @__kimi_heap_unlock(ptr %central)
+  %count = sub nuw nsw i64 %end, %start
+  %room = sub nuw nsw i64 %batch, %count
+  %room32 = trunc i64 %room to i32
+  store i32 %room32, ptr %room_at, align 4
+  ; If the batch needs more, the returned list ran out. Slot i is then the first never carved.
+  %width_at = getelementptr inbounds i16, ptr @__kimi_heap_width, i64 %class
+  %width16 = load i16, ptr %width_at, align 2
+  %width = zext i16 %width16 to i64
+  %base = getelementptr inbounds i8, ptr %slab, i64 32
+  br label %fill
+fill:
+  %j = phi i64 [ %i, %leave ], [ %after, %link ]
+  %result = phi ptr [ %list, %leave ], [ %block, %link ]
+  %done = icmp eq i64 %j, %end
+  br i1 %done, label %ready, label %link
+link:
+  %offset = mul nuw nsw i64 %j, %width
+  %block = getelementptr inbounds i8, ptr %base, i64 %offset
+  store ptr %result, ptr %block, align 16
+  %after = add nuw nsw i64 %j, 1
+  br label %fill
+ready:
+  ret ptr %result
+unavailable:
+  call void @__kimi_heap_unlock(ptr %central)
+  br label %failed
+failed:
+  ret ptr null
+}
+
+; Returns a list of at most a batch to the shards of its Slabs; -1, else the first OS error. The list is cut into runs of one page before
+; any lock is taken. A run of every slot of its Slab returns the page directly: the Slab is full, so it is in no list, and every block
+; that could lead another thread to it is here. Emptied Slabs leave ready under the lock, and their pages are returned after it.
+define internal i64 @__kimi_heap_give_back(i64 %class, ptr %list) nounwind {
+entry:
+  %runs = alloca [32 x %Run], align 16
+  %slots = call i64 @__kimi_heap_lookup(ptr @__kimi_heap_capacity, i64 %class)
+  %capacity = trunc i64 %slots to i16
+  br label %cut
+cut:
+  %head = phi ptr [ %list, %entry ], [ %next, %cut_next ]
+  %run_count = phi i64 [ 0, %entry ], [ %run_total, %cut_next ]
+  %cut_error = phi i64 [ -1, %entry ], [ %cut_result, %cut_next ]
+  %page = call ptr @llvm.ptrmask.p0.i64(ptr %head, i64 -4096)
+  br label %follow
+follow:
+  %tail = phi ptr [ %head, %cut ], [ %next, %same ]
+  %count = phi i16 [ 1, %cut ], [ %counted, %same ]
+  %next = load ptr, ptr %tail, align 16
+  %next_page = call ptr @llvm.ptrmask.p0.i64(ptr %next, i64 -4096)
+  %is_same = icmp eq ptr %next_page, %page
+  br i1 %is_same, label %same, label %ended
+same:
+  %counted = add nuw i16 %count, 1
+  br label %follow
+ended:
+  %whole = icmp eq i16 %count, %capacity
+  br i1 %whole, label %give_whole, label %keep
+give_whole:
+  %whole_error = call i64 @__kimi_heap_give_page(ptr %page)
+  %whole_first = call i64 @__kimi_heap_first_error(i64 %cut_error, i64 %whole_error)
+  br label %cut_next
+keep:
+  %run = getelementptr inbounds [32 x %Run], ptr %runs, i64 0, i64 %run_count
+  store ptr %head, ptr %run, align 8
+  %run_tail_at = getelementptr inbounds %Run, ptr %run, i64 0, i32 1
+  store ptr %tail, ptr %run_tail_at, align 8
+  %run_count_at = getelementptr inbounds %Run, ptr %run, i64 0, i32 2
+  store i16 %count, ptr %run_count_at, align 8
+  %kept = add nuw i64 %run_count, 1
+  br label %cut_next
+cut_next:
+  %run_total = phi i64 [ %run_count, %give_whole ], [ %kept, %keep ]
+  %cut_result = phi i64 [ %whole_first, %give_whole ], [ %cut_error, %keep ]
+  %cut_done = icmp eq ptr %next, null
+  br i1 %cut_done, label %group, label %cut
+
+group:
+  %index = phi i64 [ 0, %cut_next ], [ %after, %empties ]
+  %error = phi i64 [ %cut_result, %cut_next ], [ %pages_error, %empties ]
+  %finished = icmp eq i64 %index, %run_total
+  br i1 %finished, label %done, label %enter
+enter:
+  %shard = call i64 @__kimi_heap_run_shard(ptr %runs, i64 %index)
+  %central = getelementptr inbounds [16 x [22 x %Central]], ptr @__kimi_heap_central, i64 0, i64 %shard, i64 %class
+  %ready_at = getelementptr inbounds %Central, ptr %central, i64 0, i32 2
+  call void @__kimi_heap_lock(ptr %central)
+  br label %splice
+splice:
+  %at = phi i64 [ %index, %enter ], [ %after, %compare ]
+  %emptied = phi ptr [ null, %enter ], [ %emptied_now, %compare ]
+  %this = getelementptr inbounds [32 x %Run], ptr %runs, i64 0, i64 %at
+  %this_head = load ptr, ptr %this, align 8
+  %this_tail_at = getelementptr inbounds %Run, ptr %this, i64 0, i32 1
+  %this_tail = load ptr, ptr %this_tail_at, align 8
+  %this_count_at = getelementptr inbounds %Run, ptr %this, i64 0, i32 2
+  %this_count = load i16, ptr %this_count_at, align 8
+  %slab = call ptr @llvm.ptrmask.p0.i64(ptr %this_head, i64 -4096)
+  %free_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 8
+  %free = load ptr, ptr %free_at, align 8
+  store ptr %free, ptr %this_tail, align 16
+  store ptr %this_head, ptr %free_at, align 8
+  %used_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 2
+  %used = load i16, ptr %used_at, align 2
+  %still_used = sub nuw i16 %used, %this_count
+  store i16 %still_used, ptr %used_at, align 2
+  %was_full = icmp eq i16 %used, %capacity
+  br i1 %was_full, label %ready, label %test
+ready:
+  call void @__kimi_heap_push(ptr %ready_at, ptr %slab)
+  br label %test
+test:
+  %is_empty = icmp eq i16 %still_used, 0
+  br i1 %is_empty, label %empty, label %advance
+empty:
+  call void @__kimi_heap_remove(ptr %ready_at, ptr %slab)
+  %link_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 7
+  store ptr %emptied, ptr %link_at, align 8
+  br label %advance
+advance:
+  %emptied_now = phi ptr [ %emptied, %test ], [ %slab, %empty ]
+  %after = add nuw i64 %at, 1
+  %last = icmp eq i64 %after, %run_total
+  br i1 %last, label %leave, label %compare
+compare:
+  %after_shard = call i64 @__kimi_heap_run_shard(ptr %runs, i64 %after)
+  %same_shard = icmp eq i64 %after_shard, %shard
+  br i1 %same_shard, label %splice, label %leave
+leave:
+  call void @__kimi_heap_unlock(ptr %central)
+  br label %empties
+empties:
+  %dead = phi ptr [ %emptied_now, %leave ], [ %dead_next, %give ]
+  %pages_error = phi i64 [ %error, %leave ], [ %first_error, %give ]
+  %no_dead = icmp eq ptr %dead, null
+  br i1 %no_dead, label %group, label %give
+give:
+  %dead_next_at = getelementptr inbounds %Slab, ptr %dead, i64 0, i32 7
+  %dead_next = load ptr, ptr %dead_next_at, align 8
+  %page_error = call i64 @__kimi_heap_give_page(ptr %dead)
+  %first_error = call i64 @__kimi_heap_first_error(i64 %pages_error, i64 %page_error)
+  br label %empties
+done:
+  ret i64 %error
+}
+
+define internal i64 @__kimi_heap_run_shard(ptr %runs, i64 %index) alwaysinline nounwind {
+  %run = getelementptr inbounds [32 x %Run], ptr %runs, i64 0, i64 %index
+  %head = load ptr, ptr %run, align 8
+  %slab = call ptr @llvm.ptrmask.p0.i64(ptr %head, i64 -4096)
+  %shard = call i64 @__kimi_heap_shard_of(ptr %slab)
+  ret i64 %shard
+}
+
+define internal i64 @__kimi_heap_shard_of(ptr %slab) alwaysinline nounwind {
+  %shard_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 4
+  %shard8 = load i8, ptr %shard_at, align 2
+  %shard = zext i8 %shard8 to i64
+  ret i64 %shard
+}
+
+define internal i64 @__kimi_heap_first_error(i64 %earlier, i64 %later) alwaysinline nounwind {
+  %none = icmp eq i64 %earlier, -1
+  %first = select i1 %none, i64 %later, i64 %earlier
+  ret i64 %first
+}
+
+define internal i64 @__kimi_heap_lookup(ptr %table, i64 %index) alwaysinline nounwind {
+  %at = getelementptr inbounds i8, ptr %table, i64 %index
+  %byte = load i8, ptr %at, align 1
+  %value = zext i8 %byte to i64
+  ret i64 %value
+}
+
+; ---- Pages of a shard
+
+; A page of the group, with its number in byte 1; null without one. The number is written once, and every later use of the page keeps it.
+; A Region goes back to the OS only when four others stay empty, so a group that once had a Region never counts 0 again.
+define internal ptr @__kimi_heap_take_page(i64 %shard, i32 %how) nounwind {
+entry:
+  %group = getelementptr inbounds [16 x %Group], ptr @__kimi_heap_group, i64 0, i64 %shard
+  %entered = call i1 @__kimi_heap_enter(ptr %group, i32 %how)
+  br i1 %entered, label %look, label %failed
+look:
+  %usable_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 2
+  %usable = load ptr, ptr %usable_at, align 8
+  %no_usable = icmp eq ptr %usable, null
+  br i1 %no_usable, label %empty, label %found
+empty:
+  %spare_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 3
+  %spare = load ptr, ptr %spare_at, align 8
+  %no_spare = icmp eq ptr %spare, null
+  br i1 %no_spare, label %none, label %unspare
+unspare:
+  %spare_next_at = getelementptr inbounds %Region, ptr %spare, i64 0, i32 2
+  %spare_next = load ptr, ptr %spare_next_at, align 8
+  store atomic ptr %spare_next, ptr %spare_at monotonic, align 8
+  %spares_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 4
+  %spares = load i32, ptr %spares_at, align 8
+  %fewer = add i32 %spares, -1
+  store i32 %fewer, ptr %spares_at, align 8
+  br label %use
+none:
+  %regions_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 1
+  %regions = load i32, ptr %regions_at, align 4
+  %is_grow = icmp eq i32 %how, 2
+  %is_own = icmp eq i32 %how, 0
+  %no_regions = icmp eq i32 %regions, 0
+  %first_region = and i1 %is_own, %no_regions
+  %may_grow = or i1 %is_grow, %first_region
+  br i1 %may_grow, label %map, label %leave
+map:
+  %mapped = call ptr @__kimi_pages(i64 1048576)
+  %no_pages = icmp eq ptr %mapped, null
+  br i1 %no_pages, label %leave, label %format
+format:
+  %now_regions = add i32 %regions, 1
+  store i32 %now_regions, ptr %regions_at, align 4
+  store ptr null, ptr %mapped, align 4096
+  %mapped_used_at = getelementptr inbounds %Region, ptr %mapped, i64 0, i32 4
+  store i32 0, ptr %mapped_used_at, align 4
+  br label %use
+use:
+  %unused = phi ptr [ %spare, %unspare ], [ %mapped, %format ]
+  call void @__kimi_heap_push(ptr %usable_at, ptr %unused)
+  br label %found
+found:
+  %region = phi ptr [ %usable, %look ], [ %unused, %use ]
+  %used_at = getelementptr inbounds %Region, ptr %region, i64 0, i32 4
+  %used = load i32, ptr %used_at, align 4
+  %now_used = add i32 %used, 1
+  %returned = load ptr, ptr %region, align 4096
+  %no_returned = icmp eq ptr %returned, null
+  br i1 %no_returned, label %new, label %reuse
+reuse:
+  %link_at = getelementptr inbounds i8, ptr %returned, i64 8
+  %rest = load ptr, ptr %link_at, align 8
+  store ptr %rest, ptr %region, align 4096
+  br label %count
+new:
+  ; No returned pages: pages 1 through used have all been handed out.
+  %number = zext i32 %now_used to i64
+  %offset = shl nuw nsw i64 %number, 12
+  %new_page = getelementptr inbounds i8, ptr %region, i64 %offset
+  %number8 = trunc i32 %now_used to i8
+  %number_at = getelementptr inbounds %Slab, ptr %new_page, i64 0, i32 1
+  store i8 %number8, ptr %number_at, align 1
+  br label %count
+count:
+  %page = phi ptr [ %returned, %reuse ], [ %new_page, %new ]
+  store i32 %now_used, ptr %used_at, align 4
+  %full = icmp eq i32 %now_used, 255
+  br i1 %full, label %remove, label %leave
+remove:
+  call void @__kimi_heap_remove(ptr %usable_at, ptr %region)
+  br label %leave
+leave:
+  %result = phi ptr [ null, %none ], [ null, %map ], [ %page, %count ], [ %page, %remove ]
+  call void @__kimi_heap_unlock(ptr %group)
+  ret ptr %result
+failed:
+  ret ptr null
+}
+
+; Returns the page of a Slab that no block and no list leads to. -1, else the OS error of the Region it emptied.
+define internal i64 @__kimi_heap_give_page(ptr %slab) nounwind {
+entry:
+  %shard = call i64 @__kimi_heap_shard_of(ptr %slab)
+  %group = getelementptr inbounds [16 x %Group], ptr @__kimi_heap_group, i64 0, i64 %shard
+  %usable_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 2
+  %number_at = getelementptr inbounds %Slab, ptr %slab, i64 0, i32 1
+  %number8 = load i8, ptr %number_at, align 1
+  %number = zext i8 %number8 to i64
+  %offset = mul nsw i64 %number, -4096
+  %region = getelementptr inbounds i8, ptr %slab, i64 %offset
+  call void @__kimi_heap_lock(ptr %group)
+  %returned = load ptr, ptr %region, align 4096
+  %link_at = getelementptr inbounds i8, ptr %slab, i64 8
+  store ptr %returned, ptr %link_at, align 8
+  store ptr %slab, ptr %region, align 4096
+  %used_at = getelementptr inbounds %Region, ptr %region, i64 0, i32 4
+  %used = load i32, ptr %used_at, align 4
+  %now_used = add i32 %used, -1
+  store i32 %now_used, ptr %used_at, align 4
+  %was_full = icmp eq i32 %used, 255
+  br i1 %was_full, label %usable, label %test
+usable:
+  call void @__kimi_heap_push(ptr %usable_at, ptr %region)
+  br label %leave
+test:
+  %is_empty = icmp eq i32 %now_used, 0
+  br i1 %is_empty, label %empty, label %leave
+empty:
+  call void @__kimi_heap_remove(ptr %usable_at, ptr %region)
+  %spares_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 4
+  %spares = load i32, ptr %spares_at, align 8
+  %keep = icmp ult i32 %spares, 4
+  br i1 %keep, label %spare, label %surplus
+spare:
+  %spare_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 3
+  %spare_first = load ptr, ptr %spare_at, align 8
+  %next_at = getelementptr inbounds %Region, ptr %region, i64 0, i32 2
+  store ptr %spare_first, ptr %next_at, align 8
+  store atomic ptr %region, ptr %spare_at monotonic, align 8
+  %more = add i32 %spares, 1
+  store i32 %more, ptr %spares_at, align 8
+  br label %leave
+surplus:
+  %regions_at = getelementptr inbounds %Group, ptr %group, i64 0, i32 1
+  %regions = load i32, ptr %regions_at, align 4
+  %fewer = add i32 %regions, -1
+  store i32 %fewer, ptr %regions_at, align 4
+  call void @__kimi_heap_unlock(ptr %group)
+  %error = call i64 @__kimi_release_pages(ptr %region, i64 1048576)
+  ret i64 %error
+leave:
+  call void @__kimi_heap_unlock(ptr %group)
+  ret i64 -1
+}
+
+; ---- Medium blocks
+
+; A block of 2 KiB to 256 KiB: from the caller's shard, the rest of the carved area, another shard without waiting, the OS, and when
+; that fails from any shard. The pages are never returned.
+define internal ptr @__kimi_heap_medium_allocate(i64 %bytes) noinline nounwind {
+  %last = add nuw nsw i64 %bytes, 15                         ; the block's last byte, its header included
+  %zeros = call i64 @llvm.ctlz.i64(i64 %last, i1 true)
+  %class = sub nuw nsw i64 53, %zeros
+  %shard = call i64 @__kimi_heap_shard()
+  %list = getelementptr inbounds [16 x [8 x %Medium]], ptr @__kimi_heap_medium, i64 0, i64 %shard, i64 %class
+  call void @__kimi_heap_lock(ptr %list)
+  %own = call ptr @__kimi_heap_medium_pop(ptr %list)
+  %found = icmp ne ptr %own, null
+  %found_likely = call i1 @llvm.expect.i1(i1 %found, i1 true)
+  br i1 %found_likely, label %done, label %slow
+done:
+  ret ptr %own
+slow:
+  %carved = tail call ptr @__kimi_heap_medium_carve(i64 %shard, i64 %class)
+  ret ptr %carved
+}
+
+; The caller's list was empty: the rest of the order above.
+define internal ptr @__kimi_heap_medium_carve(i64 %shard, i64 %class) noinline nounwind {
+entry:
+  %size = shl nuw nsw i64 2048, %class
+  %is_half = icmp eq i64 %class, 0
+  %carved_size = select i1 %is_half, i64 4096, i64 %size
+  call void @__kimi_heap_lock(ptr @__kimi_heap_carve_lock)
+  %rest = call ptr @__kimi_heap_carve(ptr @__kimi_heap_carve_area, i64 %carved_size, i64 0)
+  %no_rest = icmp eq ptr %rest, null
+  br i1 %no_rest, label %borrow, label %tag
+borrow:
+  %borrowed = call ptr @__kimi_heap_medium_borrow(i64 %shard, i64 %class, i32 1)
+  %none_borrowed = icmp eq ptr %borrowed, null
+  br i1 %none_borrowed, label %grow, label %unlock
+grow:
+  %grown = call ptr @__kimi_heap_carve(ptr @__kimi_heap_carve_area, i64 %carved_size, i64 1048576)
+  %no_pages = icmp eq ptr %grown, null
+  br i1 %no_pages, label %search, label %tag
+search:
+  call void @__kimi_heap_unlock(ptr @__kimi_heap_carve_lock)
+  %searched = tail call ptr @__kimi_heap_medium_borrow(i64 %shard, i64 %class, i32 3)
+  ret ptr %searched
+tag:
+  %page = phi ptr [ %rest, %entry ], [ %grown, %grow ]
+  call void @__kimi_heap_unlock(ptr @__kimi_heap_carve_lock)
+  %shard_bits = shl nuw nsw i64 %shard, 8
+  %class_bits = add nuw nsw i64 %class, 32
+  %word = or i64 %shard_bits, %class_bits
+  store i64 %word, ptr %page, align 4096
+  %payload = getelementptr inbounds i8, ptr %page, i64 16
+  br i1 %is_half, label %half, label %done
+half:
+  %list = getelementptr inbounds [16 x [8 x %Medium]], ptr @__kimi_heap_medium, i64 0, i64 %shard, i64 %class
+  %second = getelementptr inbounds i8, ptr %page, i64 2064
+  call void @__kimi_heap_medium_push(ptr %list, ptr %second)
+  ret ptr %payload
+done:
+  ret ptr %payload
+unlock:
+  call void @__kimi_heap_unlock(ptr @__kimi_heap_carve_lock)
+  ret ptr %borrowed
+}
+
+; A free block of the class from any shard, the caller's last, or null. A Try skips the lists that look empty or are in use.
+define internal ptr @__kimi_heap_medium_borrow(i64 %own, i64 %class, i32 %how) nounwind {
+entry:
+  %is_try = icmp eq i32 %how, 1
+  br label %visit
+visit:
+  %distance = phi i64 [ 1, %entry ], [ %farther, %next ]
+  %sum = add nuw nsw i64 %own, %distance
+  %shard = and i64 %sum, 15
+  %list = getelementptr inbounds [16 x [8 x %Medium]], ptr @__kimi_heap_medium, i64 0, i64 %shard, i64 %class
+  %head_at = getelementptr inbounds %Medium, ptr %list, i64 0, i32 1
+  %head = load atomic ptr, ptr %head_at monotonic, align 8
+  %no_head = icmp eq ptr %head, null
+  %skip = and i1 %is_try, %no_head
+  br i1 %skip, label %next, label %enter
+enter:
+  %entered = call i1 @__kimi_heap_enter(ptr %list, i32 %how)
+  br i1 %entered, label %pop, label %next
+pop:
+  %block = call ptr @__kimi_heap_medium_pop(ptr %list)
+  %none = icmp eq ptr %block, null
+  br i1 %none, label %next, label %done
+next:
+  %farther = add nuw nsw i64 %distance, 1
+  %over = icmp eq i64 %distance, 16
+  br i1 %over, label %done, label %visit
+done:
+  %result = phi ptr [ %block, %pop ], [ null, %next ]
+  ret ptr %result
+}
+
+; The caller holds the list's lock; this releases it.
+define internal ptr @__kimi_heap_medium_pop(ptr %list) nounwind {
+entry:
+  %head_at = getelementptr inbounds %Medium, ptr %list, i64 0, i32 1
+  %block = load ptr, ptr %head_at, align 8
+  %none = icmp eq ptr %block, null
+  br i1 %none, label %leave, label %take
+take:
+  %rest = load ptr, ptr %block, align 16
+  store atomic ptr %rest, ptr %head_at monotonic, align 8
+  br label %leave
+leave:
+  call void @__kimi_heap_unlock(ptr %list)
+  ret ptr %block
+}
+
+define internal void @__kimi_heap_medium_push(ptr %list, ptr %block) nounwind {
+  %head_at = getelementptr inbounds %Medium, ptr %list, i64 0, i32 1
+  call void @__kimi_heap_lock(ptr %list)
+  %first = load ptr, ptr %head_at, align 8
+  store ptr %first, ptr %block, align 16
+  store atomic ptr %block, ptr %head_at monotonic, align 8
+  call void @__kimi_heap_unlock(ptr %list)
+  ret void
+}
+
+; ---- Large runs. One released run of at most 1 MiB is kept. A thread that finds the word busy uses the OS instead of waiting.
+
+define internal ptr @__kimi_heap_large_allocate(i64 %bytes) noinline nounwind {
+entry:
+  %rounded = add nuw i64 %bytes, 4111
+  %run = and i64 %rounded, -4096
+  %bounded = icmp ule i64 %run, 1048576
+  br i1 %bounded, label %look, label %map
+look:
+  %spare = atomicrmw xchg ptr @__kimi_heap_spare_run, ptr inttoptr (i64 1 to ptr) acquire, align 8
+  %busy = icmp eq ptr %spare, inttoptr (i64 1 to ptr)
+  br i1 %busy, label %map, label %held
+held:
+  %none = icmp eq ptr %spare, null
+  br i1 %none, label %restore, label %measure
+measure:
+  %length = load i64, ptr %spare, align 4096
+  %same = icmp eq i64 %length, %run
+  br i1 %same, label %take, label %restore
+take:
+  store atomic ptr null, ptr @__kimi_heap_spare_run release, align 8
+  br label %own
+restore:
+  store atomic ptr %spare, ptr @__kimi_heap_spare_run release, align 8
+  br label %map
+map:
+  %pages = call ptr @__kimi_pages(i64 %run)
+  %failed = icmp eq ptr %pages, null
+  br i1 %failed, label %fail, label %own
+own:
+  %start = phi ptr [ %spare, %take ], [ %pages, %map ]
+  store i64 %run, ptr %start, align 4096
+  %payload = getelementptr inbounds i8, ptr %start, i64 16
+  ret ptr %payload
+fail:
+  ret ptr null
+}
+
+; A medium block returns to the shard that carved it. A large run of at most 1 MiB replaces the kept one; the other goes to the layer.
+; -1, else the OS error.
+define internal i64 @__kimi_heap_other_release(ptr %block, ptr %page, i64 %class) noinline nounwind {
+  %is_large = icmp slt i64 %class, 0
+  br i1 %is_large, label %large, label %medium
+medium:
+  %medium_class = add nsw i64 %class, -31
+  %shard_at = getelementptr inbounds i8, ptr %page, i64 1
+  %shard8 = load i8, ptr %shard_at, align 1
+  %shard = zext i8 %shard8 to i64
+  %list = getelementptr inbounds [16 x [8 x %Medium]], ptr @__kimi_heap_medium, i64 0, i64 %shard, i64 %medium_class
+  call void @__kimi_heap_medium_push(ptr %list, ptr %block)
+  ret i64 -1
+large:
+  %run = load i64, ptr %page, align 4096
+  %bounded = icmp ule i64 %run, 1048576
+  br i1 %bounded, label %keep, label %release
+keep:
+  %spare = atomicrmw xchg ptr @__kimi_heap_spare_run, ptr inttoptr (i64 1 to ptr) acquire, align 8
+  %busy = icmp eq ptr %spare, inttoptr (i64 1 to ptr)
+  br i1 %busy, label %release, label %replace
+replace:
+  store atomic ptr %page, ptr @__kimi_heap_spare_run release, align 8
+  %none = icmp eq ptr %spare, null
+  br i1 %none, label %done, label %release
+release:
+  %victim = phi ptr [ %page, %large ], [ %page, %keep ], [ %spare, %replace ]
+  %length = load i64, ptr %victim, align 4096
+  %error = call i64 @__kimi_release_pages(ptr %victim, i64 %length)
+  ret i64 %error
+done:
+  ret i64 -1
+}
+
+; ---- Locks, lists and areas
+
+define internal void @__kimi_heap_lock(ptr %lock) nounwind {
+entry:
+  br label %take
+take:
+  %held = atomicrmw xchg ptr %lock, i32 1 acquire, align 4
+  %free = icmp eq i32 %held, 0
+  %free_likely = call i1 @llvm.expect.i1(i1 %free, i1 true)
+  br i1 %free_likely, label %done, label %test
+test:
+  %state = load atomic i32, ptr %lock monotonic, align 4
+  %released = icmp eq i32 %state, 0
+  br i1 %released, label %take, label %pause
+pause:
+  call void @llvm.x86.sse2.pause()
+  br label %test
+done:
+  ret void
+}
+
+; Takes the lock and returns true, except that a Try returns false when it is held.
+define internal i1 @__kimi_heap_enter(ptr %lock, i32 %how) nounwind {
+entry:
+  %is_try = icmp eq i32 %how, 1
+  br i1 %is_try, label %look, label %wait
+look:
+  %state = load atomic i32, ptr %lock monotonic, align 4
+  %free = icmp eq i32 %state, 0
+  br i1 %free, label %attempt, label %failed
+attempt:
+  %held = atomicrmw xchg ptr %lock, i32 1 acquire, align 4
+  %taken = icmp eq i32 %held, 0
+  ret i1 %taken
+wait:
+  call void @__kimi_heap_lock(ptr %lock)
+  ret i1 true
+failed:
+  ret i1 false
+}
+
+define internal void @__kimi_heap_unlock(ptr %lock) alwaysinline nounwind {
+  store atomic i32 0, ptr %lock release, align 4
+  ret void
+}
+
+; Doubly linked lists of Slabs (ready) and Regions (usable), which have previous at offset 8 and next at 16. The ends are null.
+define internal void @__kimi_heap_push(ptr %head_at, ptr %item) nounwind {
+entry:
+  %first = load ptr, ptr %head_at, align 8
+  %previous_at = getelementptr inbounds i8, ptr %item, i64 8
+  %next_at = getelementptr inbounds i8, ptr %item, i64 16
+  store ptr null, ptr %previous_at, align 8
+  store ptr %first, ptr %next_at, align 8
+  store atomic ptr %item, ptr %head_at monotonic, align 8
+  %alone = icmp eq ptr %first, null
+  br i1 %alone, label %done, label %link
+link:
+  %first_previous_at = getelementptr inbounds i8, ptr %first, i64 8
+  store ptr %item, ptr %first_previous_at, align 8
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__kimi_heap_remove(ptr %head_at, ptr %item) nounwind {
+entry:
+  %previous_at = getelementptr inbounds i8, ptr %item, i64 8
+  %next_at = getelementptr inbounds i8, ptr %item, i64 16
+  %previous = load ptr, ptr %previous_at, align 8
+  %next = load ptr, ptr %next_at, align 8
+  %is_first = icmp eq ptr %previous, null
+  br i1 %is_first, label %head, label %middle
+head:
+  store atomic ptr %next, ptr %head_at monotonic, align 8
+  br label %back
+middle:
+  %previous_next_at = getelementptr inbounds i8, ptr %previous, i64 16
+  store ptr %next, ptr %previous_next_at, align 8
+  br label %back
+back:
+  %is_last = icmp eq ptr %next, null
+  br i1 %is_last, label %done, label %link
+link:
+  %next_previous_at = getelementptr inbounds i8, ptr %next, i64 8
+  store ptr %previous, ptr %next_previous_at, align 8
+  br label %done
+done:
+  ret void
+}
+
+; The next bytes of an area (next, end) whose lock the caller holds. When they do not fit, the area is replaced by new pages of the
+; growth, unless that is 0, and its rest is abandoned; null without them.
+define internal ptr @__kimi_heap_carve(ptr %area, i64 %size, i64 %growth) nounwind {
+entry:
+  %end_at = getelementptr inbounds [2 x ptr], ptr %area, i64 0, i64 1
+  %next = load ptr, ptr %area, align 8
+  %end = load ptr, ptr %end_at, align 8
+  %next_address = ptrtoint ptr %next to i64
+  %end_address = ptrtoint ptr %end to i64
+  %room = sub i64 %end_address, %next_address
+  %fits = icmp ule i64 %size, %room
+  br i1 %fits, label %bump, label %grow
+grow:
+  %fixed = icmp eq i64 %growth, 0
+  br i1 %fixed, label %failed, label %map
+map:
+  %pages = call ptr @__kimi_pages(i64 %growth)
+  %no_pages = icmp eq ptr %pages, null
+  br i1 %no_pages, label %failed, label %replace
+replace:
+  %pages_end = getelementptr inbounds i8, ptr %pages, i64 %growth
+  store ptr %pages_end, ptr %end_at, align 8
+  br label %bump
+bump:
+  %start = phi ptr [ %next, %entry ], [ %pages, %replace ]
+  %after = getelementptr inbounds i8, ptr %start, i64 %size
+  store ptr %after, ptr %area, align 8
+  ret ptr %start
+failed:
+  ret ptr null
+}
