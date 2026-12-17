@@ -424,6 +424,20 @@ static void medium_halves(void) {
     for (int i = 0; i < 4096; ++i) drop_marked(blocks[i]);
 }
 
+// Threads take and release large runs at once, and often find the word of the kept run busy. In the end only that run is left.
+static void churn_large(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 20000; ++i) drop(take(300000));
+}
+
+static void large_runs(void) {
+    start_actors(4);
+    uint64_t before = held;
+    for (int i = 0; i < 4; ++i) begin(i, churn_large, NULL);
+    for (int i = 0; i < 4; ++i) finish(i);
+    REQUIRE(held <= before + 1 * MiB);
+}
+
 // Threads make their records at the same moment. One record exists before, so that they share one area instead of mapping one each.
 static volatile LONG arrived, released;
 static void first_call(void *argument) {
@@ -460,7 +474,12 @@ static void consume(void *unused) {
     }
 }
 
+// At most 66 blocks live at once: 64 in the slots and one with each thread. They are taken first, so that the peak after the first
+// pairs does not depend on how far the producer was ahead.
 static void flow(size_t size, size_t pairs) {
+    void *most[66];
+    for (int i = 0; i < 66; ++i) most[i] = take(size);
+    for (int i = 0; i < 66; ++i) drop(most[i]);
     channel.size = size;
     channel.pairs = pairs;
     start_actors(1);
@@ -905,6 +924,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "other_shards")) other_shards();
     else if (!strcmp(name, "medium_shards")) medium_shards();
     else if (!strcmp(name, "medium_halves")) medium_halves();
+    else if (!strcmp(name, "large_runs")) large_runs();
     else if (!strcmp(name, "simultaneous_start")) simultaneous_start();
     else if (!strcmp(name, "flow")) flow((size_t)a, (size_t)b);
     else if (!strcmp(name, "no_pages")) no_pages();
