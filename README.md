@@ -4,7 +4,7 @@ KimiAlloc is a standalone Windows x64 development solution for the allocator use
 Kimigayo programs. The .NET tests and the native benchmark worker load the same DLL.
 There is no dependency on a Kimigayo checkout.
 
-The designs are in Japanese. The thread cache has four implementations, `ThreadCache`, `ThreadCacheA`, `ThreadCacheD` and `ThreadCacheDG`.
+The designs are in Japanese. The thread cache has five implementations, `ThreadCache`, `ThreadCacheA`, `ThreadCacheD`, `ThreadCacheDG` and `ThreadCacheA2`.
 **`ThreadCacheDG` is adopted** (2026-12-17). Kimigayo does not use it yet, so `Baseline` stays the default and the reference here.
 
 | Design | Threads | Idea |
@@ -13,7 +13,7 @@ The designs are in Japanese. The thread cache has four implementations, `ThreadC
 | [Boundary bitmaps](docs/BOUNDARY_BITMAPS.md) | Multiple | Track live starts and ends to merge adjacent holes across sizes |
 | [Sharded lists](docs/SHARDED_LISTS.md) | Multiple | Free lists whose head is also the lock |
 | [Page ownership](docs/PAGE_OWNERSHIP.md) | Multiple | A thread owns only the pages it is filling |
-| [Thread cache](docs/THREAD_CACHE.md), [revision A](docs/THREAD_CACHE_A.md), [revision D](docs/THREAD_CACHE_D.md), [revision DG](docs/THREAD_CACHE_DG.md) | Multiple | **Implemented.** Per-thread lists over 16 shards. Revision A links new slots outside the lock and remembers the last donor shard. Revision D adds up to four whole batches kept in each shard and class. Revision DG keeps the threads' records 4 KiB apart. |
+| [Thread cache](docs/THREAD_CACHE.md), [revision A](docs/THREAD_CACHE_A.md), [revision D](docs/THREAD_CACHE_D.md), [revision DG](docs/THREAD_CACHE_DG.md), [revision A2](docs/THREAD_CACHE_A2.md) | Multiple | **Implemented.** Per-thread lists over 16 shards. Revision A links new slots outside the lock and remembers the last donor shard. Revision D adds up to four whole batches kept in each shard and class. Revision DG keeps the threads' records 4 KiB apart. A2 shortens DG's lookup of the current thread's record. |
 | [Sharded slabs](docs/SHARDED_SLAB.md) | Multiple | On hold. Slabs in 16 shards, with a lock for each class and for the pages of a shard |
 
 The last four share [a common design](docs/MT_COMMON.md), which also holds their prototype measurements.

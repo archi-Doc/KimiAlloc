@@ -1,4 +1,4 @@
-; ThreadCacheDG (docs/THREAD_CACHE_DG.md): heap blocks over the platform layer's pages, for any number of threads. Both routines
+; ThreadCacheA2 (docs/THREAD_CACHE_A2.md): heap blocks over the platform layer's pages, for any number of threads. Both routines
 ; may be called by several threads at once. No OS call and no C runtime: pages come from __kimi_pages, the thread from __kimi_thread_id.
 ; For x64 only, because of the pause instruction.
 ;
@@ -142,52 +142,54 @@ other:
 
 ; ---- Threads
 
-; Spreads the identity's changing bits: the top 4 bits are the thread's shard, the top 8 its bucket of records.
-define internal i32 @__kimi_heap_hash(i64 %id) alwaysinline nounwind {
+; Spread the identity's changing bits across the 16 shards as in ThreadCacheDG.
+define internal i64 @__kimi_heap_shard() alwaysinline nounwind {
+  %id = call i64 @__kimi_thread_id()
   %high = lshr i64 %id, 13
   %low = trunc i64 %high to i32
   %hash = mul i32 %low, -1640531527
-  ret i32 %hash
-}
-
-define internal i64 @__kimi_heap_shard() alwaysinline nounwind {
-  %id = call i64 @__kimi_thread_id()
-  %hash = call i32 @__kimi_heap_hash(i64 %id)
   %top = lshr i32 %hash, 28
   %shard = zext i32 %top to i64
   ret i64 %shard
 }
 
+; Identities 8 KiB apart use consecutive buckets. Only the full key identifies a record.
 define internal ptr @__kimi_heap_bucket(i64 %id) alwaysinline nounwind {
-  %hash = call i32 @__kimi_heap_hash(i64 %id)
-  %top = lshr i32 %hash, 24
-  %index = zext i32 %top to i64
+  %high = lshr i64 %id, 13
+  %index = and i64 %high, 255
   %bucket = getelementptr inbounds ptr, ptr @__kimi_heap_records, i64 %index
   ret ptr %bucket
 }
 
 ; The caller's record, or null. key and next do not change once a record is in its bucket.
+; Check the head outside the loop so that a hit falls through to the cache. The volatile key load
+; on collisions keeps LLVM from merging the two comparisons. Only the bucket acquire synchronizes.
 define internal ptr @__kimi_heap_record() alwaysinline nounwind {
 entry:
   %id = call i64 @__kimi_thread_id()
   %bucket = call ptr @__kimi_heap_bucket(i64 %id)
   %first = load atomic ptr, ptr %bucket acquire, align 8
-  br label %test
-test:
-  %record = phi ptr [ %first, %entry ], [ %next, %skip ]
-  %end = icmp eq ptr %record, null
-  br i1 %end, label %done, label %compare
+  %empty = icmp eq ptr %first, null
+  br i1 %empty, label %head, label %compare
 compare:
-  %key = load i64, ptr %record, align 64
+  %key = load i64, ptr %first, align 64
   %same = icmp eq i64 %key, %id
   %same_likely = call i1 @llvm.expect.i1(i1 %same, i1 true)
-  br i1 %same_likely, label %done, label %skip
+  br i1 %same_likely, label %head, label %skip
+head:
+  ret ptr %first
 skip:
+  %record = phi ptr [ %first, %compare ], [ %next, %test ]
   %next_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 1
   %next = load ptr, ptr %next_at, align 8
-  br label %test
+  %end = icmp eq ptr %next, null
+  br i1 %end, label %done, label %test
+test:
+  %other = load volatile i64, ptr %next, align 64
+  %match = icmp eq i64 %other, %id
+  br i1 %match, label %done, label %skip
 done:
-  ret ptr %record
+  ret ptr %next
 }
 
 ; Adds the caller's record, empty; null without pages. No other thread can add one with this key.
