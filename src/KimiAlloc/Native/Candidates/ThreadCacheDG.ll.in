@@ -321,7 +321,7 @@ done:
 
 ; A kept batch, or 1 to a batch of linked blocks of one Slab, and their number; or null. In the order above, so that free space anywhere
 ; comes before the OS.
-define internal ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %room_at) nounwind {
+define internal ptr @__kimi_heap_fetch(ptr %record, i64 %class, ptr %room_at) noinline nounwind {
 entry:
   %own = call i64 @__kimi_heap_shard()
   %donor_at = getelementptr inbounds %Record, ptr %record, i64 0, i32 5
