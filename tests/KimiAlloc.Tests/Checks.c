@@ -105,9 +105,9 @@ static void shuffle(void **blocks, int count, uint32_t seed) {
 
 // ---- Threads that live until the end and do one thing at a time
 
-enum { MaxActors = 32 };
+enum { MaxActors = 32, CollisionActors = 256 + 1 };
 typedef struct { HANDLE thread, go, done; void (*body)(void *); void *argument; } actor;
-static actor actors[MaxActors];
+static actor actors[CollisionActors];
 
 static DWORD WINAPI actor_main(void *self) {
     actor *a = self;
@@ -141,6 +141,7 @@ static void on(int i, void (*body)(void *), void *argument) {
 }
 
 static void take_one(void *result) { *(void **)result = take(1000); }
+static void drop_one(void *block) { drop(block); }
 
 // Starts the actors and returns two of them that use different shards. Their first blocks stay allocated.
 static void different_shards(int *first, int *second) {
@@ -389,6 +390,25 @@ static void sequence(int threads, int count) {
 static void inherited(void) {
     sequence(1000, 200);
     REQUIRE(held <= 32 * MiB);
+}
+
+// More live identities than buckets. Even behind a newer record, each thread must find its own list.
+// Release and retake in the same order: threads sharing a list by mistake would get each other's blocks.
+static void record_collisions(void) {
+    void *blocks[CollisionActors];
+    uintptr_t addresses[CollisionActors];
+    start_actors(CollisionActors);
+    for (int i = 0; i < CollisionActors; ++i) {
+        on(i, take_one, &blocks[i]);
+        addresses[i] = (uintptr_t)blocks[i];
+        for (int j = 0; j < i; ++j) REQUIRE(addresses[j] != addresses[i]);
+    }
+    for (int i = 0; i < CollisionActors; ++i) on(i, drop_one, blocks[i]);
+    for (int i = 0; i < CollisionActors; ++i) {
+        on(i, take_one, &blocks[i]);
+        REQUIRE((uintptr_t)blocks[i] == addresses[i]);
+    }
+    for (int i = 0; i < CollisionActors; ++i) on(i, drop_one, blocks[i]);
 }
 
 // Space that one thread freed serves the next one, although it uses another shard.
@@ -712,7 +732,6 @@ static void kept(int k) {
 // none, or one of another length. A page with fewer slots than a batch gives a short list where no batch is kept, so such a class is
 // left out. With own, that batch is the spare one: actor 2 first releases two batches of its own and takes the last released one back.
 static void take_first(void *result) { *(void **)result = take(pile_size); }
-static void drop_one(void *block) { drop(block); }
 static void batch_count(int own) {
     free_regions();
     for (int c = 0; c < 22; ++c) {
@@ -921,6 +940,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(name, "whole_pages")) whole_pages();
     else if (!strcmp(name, "handover")) handover();
     else if (!strcmp(name, "inherited")) inherited();
+    else if (!strcmp(name, "record_collisions")) record_collisions();
     else if (!strcmp(name, "other_shards")) other_shards();
     else if (!strcmp(name, "medium_shards")) medium_shards();
     else if (!strcmp(name, "medium_halves")) medium_halves();

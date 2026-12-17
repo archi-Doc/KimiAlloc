@@ -97,7 +97,8 @@ the current class boundaries, LIFO reuse and large-run cache behavior.
 
 For a candidate, [CandidateTests](tests/KimiAlloc.Tests/CandidateTests.cs) replaces BaselineTests. It runs
 [Checks.c](tests/KimiAlloc.Tests/Checks.c), which links the same IR with a page layer that counts pages, fills them with
-garbage and fails on request, and calls it from up to 32 threads. Each check runs in a new process.
+garbage and fails on request. Stress checks use up to 32 threads. The record lookup check keeps
+257 threads alive so that at least two share a bucket. Each check runs in a new process.
 
 ## Measurement
 

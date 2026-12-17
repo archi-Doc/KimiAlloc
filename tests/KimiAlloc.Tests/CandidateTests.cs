@@ -27,6 +27,7 @@ public class CandidateTests
     [InlineData("wait_for_medium")]
     [InlineData("handover")]
     [InlineData("inherited")]
+    [InlineData("record_collisions")]
     [InlineData("other_shards")]
     [InlineData("medium_shards")]
     [InlineData("flow", "64", "1000000")]
