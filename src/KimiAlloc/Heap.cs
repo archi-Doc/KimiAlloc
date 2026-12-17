@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace KimiAlloc;
 
-/// <summary>A single process-wide heap. Callers must serialize all allocations and releases.</summary>
+/// <summary>A single process-wide heap. Callers must serialize all allocations and releases if it is built with Baseline.</summary>
 public static unsafe partial class Heap
 {
     /// <summary>Returns a 16-byte aligned block, or null on failure. Zero requests the smallest block.</summary>

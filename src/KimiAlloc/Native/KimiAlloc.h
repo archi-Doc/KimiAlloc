@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Single process-wide heap. Serialize access, including calls made through .NET.
+// Single process-wide heap. With Baseline, serialize access, including calls made through .NET. The thread cache candidates need none of this.
 #ifdef __cplusplus
 extern "C" {
 #endif

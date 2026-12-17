@@ -5,6 +5,7 @@ Kimigayo programs. The .NET tests and the native benchmark worker load the same 
 There is no dependency on a Kimigayo checkout.
 
 The designs are in Japanese. The thread cache has three implementations, `ThreadCache`, `ThreadCacheA` and `ThreadCacheD`.
+**`ThreadCacheD` is adopted** (2026-12-17). Kimigayo does not use it yet, so `Baseline` stays the default and the reference here.
 
 | Design | Threads | Idea |
 | --- | --- | --- |
@@ -41,8 +42,8 @@ After changing the toolchain, rebuild with `dotnet build -t:Rebuild -c Release`.
 
 ## Interface
 
-Serialize calls across the entire process: the baseline has shared mutable state and no locks.
-Only a multithreaded candidate may be called from several threads at once.
+With `Baseline`, serialize calls across the entire process: it has shared mutable state and no locks.
+The thread cache candidates may be called from several threads at once, and a block may be released on any thread.
 Each live pointer must be returned exactly once to the DLL that allocated it. Memory is
 uninitialized. Invalid frees and access after release are undefined.
 
